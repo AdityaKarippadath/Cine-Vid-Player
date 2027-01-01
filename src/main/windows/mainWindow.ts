@@ -3,6 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { IPC_CHANNELS } from '../../shared/constants';
 import { WindowState } from '../../shared/types';
+import { getWindowChromeConfig, RuntimePlatform } from '../../shared/windowChrome';
 import { logger } from '../services/logger';
 import { storeService } from '../services/storeService';
 import { buildLoadErrorPageUrl, resolveRendererLoadTarget } from './rendererLoader';
@@ -25,6 +26,15 @@ export function getMainWindow(): BrowserWindow | null {
 export function createMainWindow(): BrowserWindow {
   const savedState = storeService.getWindowState();
   const appIconPath = resolveAppIconPath();
+  const platform: RuntimePlatform =
+    process.platform === 'linux' || process.platform === 'darwin' || process.platform === 'win32'
+      ? process.platform
+      : 'other';
+  const chromeConfig = getWindowChromeConfig(platform, true);
+
+  logger.info(
+    `Window chrome config: platform=${platform}, frame=${chromeConfig.useNativeFrame}, titleBarStyle=${chromeConfig.titleBarStyle}`
+  );
 
   const defaultWidth = 1100;
   const defaultHeight = 720;
@@ -38,8 +48,8 @@ export function createMainWindow(): BrowserWindow {
     minHeight: 520,
     backgroundColor: '#050505',
     show: false, // Show when ready to prevent flicker
-    frame: process.platform !== 'darwin', // Frameless on Windows/Linux for custom sleek titlebar, or standard with titlebar overlay
-    titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
+    frame: chromeConfig.useNativeFrame,
+    titleBarStyle: chromeConfig.titleBarStyle,
     title: 'Cine Media Player',
     ...(appIconPath ? { icon: appIconPath } : {}),
     webPreferences: {
