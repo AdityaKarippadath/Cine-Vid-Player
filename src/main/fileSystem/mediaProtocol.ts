@@ -1,8 +1,100 @@
-import { protocol, net } from 'electron';
+import { protocol } from 'electron';
+import fs from 'fs';
 import path from 'path';
-import { pathToFileURL } from 'url';
+import { Readable } from 'stream';
 import { CUSTOM_MEDIA_PROTOCOL } from '../../shared/constants';
 import { logger } from '../services/logger';
+
+const MIME_TYPES: Record<string, string> = {
+  '.mp4': 'video/mp4',
+  '.m4v': 'video/mp4',
+  '.mkv': 'video/x-matroska',
+  '.webm': 'video/webm',
+  '.mov': 'video/quicktime',
+  '.avi': 'video/x-msvideo',
+  '.ogv': 'video/ogg',
+  '.mpeg': 'video/mpeg',
+  '.mpg': 'video/mpeg',
+  '.ts': 'video/mp2t',
+  '.wmv': 'video/x-ms-wmv',
+  '.flv': 'video/x-flv',
+  '.3gp': 'video/3gpp',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.flac': 'audio/flac',
+  '.m4a': 'audio/mp4',
+  '.ogg': 'audio/ogg'
+};
+
+const CORS_HEADERS: Record<string, string> = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
+  'Access-Control-Allow-Headers': 'Range, Content-Type, Accept',
+  'Access-Control-Expose-Headers': 'Accept-Ranges, Content-Length, Content-Range, Content-Type',
+  'Accept-Ranges': 'bytes'
+};
+
+function getMimeType(filePath: string): string {
+  const ext = path.extname(filePath).toLowerCase();
+  return MIME_TYPES[ext] || 'application/octet-stream';
+}
+
+function resolveFilePathFromMediaUrl(rawUrl: string): string {
+  let stripped = rawUrl.replace(new RegExp(`^${CUSTOM_MEDIA_PROTOCOL}:/{1,3}`), '');
+
+  // Strip query string and hash fragment if present
+  const queryIdx = stripped.indexOf('?');
+  if (queryIdx !== -1) stripped = stripped.slice(0, queryIdx);
+  const hashIdx = stripped.indexOf('#');
+  if (hashIdx !== -1) stripped = stripped.slice(0, hashIdx);
+
+  let filePath = decodeURIComponent(stripped);
+
+  if (process.platform === 'win32' && /^[a-zA-Z]:[/\\]/.test(filePath)) {
+    filePath = path.normalize(filePath);
+  } else if (process.platform === 'win32' && /^[a-zA-Z][/\\]/.test(filePath)) {
+    // Handle standard scheme normalization where 'C:/...' may become 'c/...'
+    filePath = path.normalize(`${filePath[0].toUpperCase()}:${filePath.slice(1)}`);
+  } else if (!filePath.startsWith('/')) {
+    filePath = '/' + filePath;
+  }
+
+  return filePath;
+}
+
+function parseByteRange(
+  rangeHeader: string,
+  fileSize: number
+): { start: number; end: number } | null {
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
+  if (!match) return null;
+
+  const [, startStr, endStr] = match;
+  if (!startStr && !endStr) return null;
+
+  if (!startStr) {
+    // Suffix range: bytes=-500
+    const suffixLength = Number.parseInt(endStr, 10);
+    if (!Number.isFinite(suffixLength) || suffixLength <= 0) return null;
+    const start = Math.max(0, fileSize - suffixLength);
+    return { start, end: fileSize - 1 };
+  }
+
+  const start = Number.parseInt(startStr, 10);
+  const end = endStr ? Number.parseInt(endStr, 10) : fileSize - 1;
+
+  if (
+    !Number.isFinite(start) ||
+    !Number.isFinite(end) ||
+    start < 0 ||
+    start >= fileSize ||
+    end < start
+  ) {
+    return null;
+  }
+
+  return { start, end: Math.min(end, fileSize - 1) };
+}
 
 export function registerMediaPrivilegedScheme() {
   try {
@@ -27,34 +119,75 @@ export function registerMediaPrivilegedScheme() {
 
 export function setupMediaProtocolHandler() {
   try {
-    // Protocol handler for media:// - streaming local files with native byte-range support
-    protocol.handle(CUSTOM_MEDIA_PROTOCOL, (request) => {
+    // Protocol handler for media:// - streams local files with true HTTP 206 byte-range support
+    // and CORS headers so both main playback and hidden thumbnail canvas extraction work safely.
+    protocol.handle(CUSTOM_MEDIA_PROTOCOL, async (request) => {
+      if (request.method === 'OPTIONS') {
+        return new Response(null, { status: 204, headers: CORS_HEADERS });
+      }
+
       try {
-        const rawUrl = request.url;
-        // Parse the url: media://path/to/video.mp4 or media://C:/path/to/video.mp4
-        let filePath = rawUrl.replace(new RegExp(`^${CUSTOM_MEDIA_PROTOCOL}:/{1,3}`), '');
-
-        // Decode URI components
-        filePath = decodeURIComponent(filePath);
-
-        // On Windows, if path looks like 'c:/path' or 'C:/path'
-        if (process.platform === 'win32' && /^[a-zA-Z]:[/\\]/.test(filePath)) {
-          // Normalize Windows path
-          filePath = path.normalize(filePath);
-        } else if (!filePath.startsWith('/')) {
-          filePath = '/' + filePath;
+        const filePath = resolveFilePathFromMediaUrl(request.url);
+        const stats = await fs.promises.stat(filePath);
+        if (!stats.isFile()) {
+          return new Response('Media path is not a file', { status: 404, headers: CORS_HEADERS });
         }
 
-        const fileUrl = pathToFileURL(filePath).toString();
-        logger.debug(`Streaming media protocol: ${rawUrl} -> ${fileUrl}`);
+        const fileSize = stats.size;
+        const mimeType = getMimeType(filePath);
+        const rangeHeader = request.headers.get('range');
 
-        return net.fetch(fileUrl, {
-          headers: request.headers,
-          method: request.method
-        });
+        logger.debug(`Streaming media protocol: ${request.url} -> ${filePath} (${rangeHeader || 'full'})`);
+
+        if (rangeHeader) {
+          const parsed = parseByteRange(rangeHeader, fileSize);
+          if (!parsed) {
+            return new Response(null, {
+              status: 416,
+              headers: {
+                ...CORS_HEADERS,
+                'Content-Range': `bytes */${fileSize}`
+              }
+            });
+          }
+
+          const { start, end } = parsed;
+          const chunkSize = end - start + 1;
+          const headers = {
+            ...CORS_HEADERS,
+            'Content-Type': mimeType,
+            'Content-Length': String(chunkSize),
+            'Content-Range': `bytes ${start}-${end}/${fileSize}`
+          };
+
+          if (request.method === 'HEAD') {
+            return new Response(null, { status: 206, headers });
+          }
+
+          const nodeStream = fs.createReadStream(filePath, { start, end });
+          const webStream = Readable.toWeb(nodeStream) as ReadableStream<Uint8Array>;
+          return new Response(webStream, { status: 206, headers });
+        }
+
+        const headers = {
+          ...CORS_HEADERS,
+          'Content-Type': mimeType,
+          'Content-Length': String(fileSize)
+        };
+
+        if (request.method === 'HEAD') {
+          return new Response(null, { status: 200, headers });
+        }
+
+        const nodeStream = fs.createReadStream(filePath);
+        const webStream = Readable.toWeb(nodeStream) as ReadableStream<Uint8Array>;
+        return new Response(webStream, { status: 200, headers });
       } catch (err) {
         logger.error(`Error handling media protocol for ${request.url}`, err);
-        return new Response('Media file not found or inaccessible', { status: 404 });
+        return new Response('Media file not found or inaccessible', {
+          status: 404,
+          headers: CORS_HEADERS
+        });
       }
     });
 

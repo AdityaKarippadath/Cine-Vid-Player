@@ -1,6 +1,8 @@
 import React, { useRef, useState, useCallback, useEffect } from 'react';
 import { TimeTooltip } from './TimeTooltip';
 import { VideoBookmark } from '../../types';
+import { useTimelineThumbnail } from '../../hooks/useTimelineThumbnail';
+import { calculateHoverTime } from '../../utils/thumbnailCache';
 
 interface TimelineProps {
   currentTime: number;
@@ -10,6 +12,8 @@ interface TimelineProps {
   accentColor?: string;
   bookmarks?: VideoBookmark[];
   onSelectBookmark?: (bookmark: VideoBookmark) => void;
+  videoId?: string;
+  videoUrl?: string;
 }
 
 export const Timeline: React.FC<TimelineProps> = ({
@@ -19,54 +23,139 @@ export const Timeline: React.FC<TimelineProps> = ({
   onSeek,
   accentColor = '#00F0FF',
   bookmarks = [],
-  onSelectBookmark
+  onSelectBookmark,
+  videoId,
+  videoUrl
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const hoverRafRef = useRef<number | null>(null);
+  const pendingHoverRef = useRef<{ x: number; width: number; percent: number } | null>(null);
+
   const [isHovering, setIsHovering] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
+  const [timelineWidth, setTimelineWidth] = useState(0);
+  const [hoverX, setHoverX] = useState(0);
   const [hoverPercent, setHoverPercent] = useState(0);
   const [dragPercent, setDragPercent] = useState(0);
 
   const playedPercent = duration > 0 ? Math.min(100, Math.max(0, (currentTime / duration) * 100)) : 0;
   const currentPercent = isDragging ? dragPercent : playedPercent;
 
-  const calculatePercentFromEvent = useCallback((e: MouseEvent | React.MouseEvent<HTMLDivElement>) => {
-    if (!containerRef.current) return 0;
-    const rect = containerRef.current.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    const percent = Math.min(100, Math.max(0, (x / rect.width) * 100));
-    return percent;
+  // Keep timeline width in sync across window resizes, fullscreen toggles, and layout changes
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+
+    const updateWidth = () => {
+      const rect = el.getBoundingClientRect();
+      setTimelineWidth(rect.width);
+    };
+
+    updateWidth();
+
+    if (typeof ResizeObserver !== 'undefined') {
+      const observer = new ResizeObserver((entries) => {
+        const entry = entries[0];
+        if (entry) {
+          setTimelineWidth(entry.contentRect.width);
+        }
+      });
+      observer.observe(el);
+      return () => observer.disconnect();
+    }
+
+    window.addEventListener('resize', updateWidth);
+    return () => window.removeEventListener('resize', updateWidth);
+  }, []);
+
+  // Cancel any pending rAF hover update on unmount
+  useEffect(() => {
+    return () => {
+      if (hoverRafRef.current !== null) {
+        cancelAnimationFrame(hoverRafRef.current);
+        hoverRafRef.current = null;
+      }
+    };
+  }, []);
+
+  const getGeometryFromEvent = useCallback((e: MouseEvent | React.MouseEvent<HTMLDivElement>) => {
+    const el = containerRef.current;
+    if (!el) return { x: 0, width: 0, percent: 0 };
+    const rect = el.getBoundingClientRect();
+    const width = rect.width;
+    const x = Math.min(width, Math.max(0, e.clientX - rect.left));
+    const percent = width > 0 ? (x / width) * 100 : 0;
+    return { x, width, percent };
+  }, []);
+
+  const scheduleHoverUpdate = useCallback((x: number, width: number, percent: number) => {
+    pendingHoverRef.current = { x, width, percent };
+    if (hoverRafRef.current !== null) return;
+
+    hoverRafRef.current = requestAnimationFrame(() => {
+      hoverRafRef.current = null;
+      const latest = pendingHoverRef.current;
+      if (!latest) return;
+      setHoverX(latest.x);
+      setHoverPercent(latest.percent);
+      if (latest.width > 0) {
+        setTimelineWidth(latest.width);
+      }
+    });
+  }, []);
+
+  const handleMouseEnter = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
+    const { x, width, percent } = getGeometryFromEvent(e);
+    setTimelineWidth(width);
+    setHoverX(x);
+    setHoverPercent(percent);
+    setIsHovering(true);
+  }, [getGeometryFromEvent]);
+
+  const handleMouseLeave = useCallback(() => {
+    if (hoverRafRef.current !== null) {
+      cancelAnimationFrame(hoverRafRef.current);
+      hoverRafRef.current = null;
+    }
+    pendingHoverRef.current = null;
+    setIsHovering(false);
   }, []);
 
   const handleMouseMove = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
-    const percent = calculatePercentFromEvent(e);
-    setHoverPercent(percent);
-  }, [calculatePercentFromEvent]);
+    const { x, width, percent } = getGeometryFromEvent(e);
+    scheduleHoverUpdate(x, width, percent);
+  }, [getGeometryFromEvent, scheduleHoverUpdate]);
 
   const handleMouseDown = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
     e.preventDefault();
-    const percent = calculatePercentFromEvent(e);
+    const { x, width, percent } = getGeometryFromEvent(e);
     setIsDragging(true);
     setDragPercent(percent);
+    setHoverX(x);
+    setHoverPercent(percent);
+    if (width > 0) {
+      setTimelineWidth(width);
+    }
 
     if (duration > 0) {
       onSeek((percent / 100) * duration);
     }
-  }, [calculatePercentFromEvent, duration, onSeek]);
+  }, [getGeometryFromEvent, duration, onSeek]);
 
   useEffect(() => {
     if (!isDragging) return;
 
     const handleGlobalMouseMove = (e: MouseEvent) => {
-      const percent = calculatePercentFromEvent(e);
+      const { x, width, percent } = getGeometryFromEvent(e);
       setDragPercent(percent);
+      scheduleHoverUpdate(x, width, percent);
       if (duration > 0) {
         onSeek((percent / 100) * duration);
       }
     };
 
     const handleGlobalMouseUp = (e: MouseEvent) => {
-      const percent = calculatePercentFromEvent(e);
+      const { percent } = getGeometryFromEvent(e);
       setIsDragging(false);
       if (duration > 0) {
         onSeek((percent / 100) * duration);
@@ -80,11 +169,27 @@ export const Timeline: React.FC<TimelineProps> = ({
       window.removeEventListener('mousemove', handleGlobalMouseMove);
       window.removeEventListener('mouseup', handleGlobalMouseUp);
     };
-  }, [isDragging, calculatePercentFromEvent, duration, onSeek]);
+  }, [isDragging, getGeometryFromEvent, scheduleHoverUpdate, duration, onSeek]);
 
-  const hoverTime = (hoverPercent / 100) * duration;
+  const effectiveWidth = timelineWidth > 0 ? timelineWidth : 1;
+  const hoverTime = calculateHoverTime(hoverX, effectiveWidth, duration);
+  const previewActive = (isHovering || isDragging) && duration > 0;
 
-  // Find if hover is close to any bookmark (within ±1.8% of timeline or ±2.5s)
+  const {
+    thumbnailUrl,
+    isLoading: isLoadingThumbnail,
+    hasError: hasThumbnailError,
+    isExact: isExactThumbnail,
+    isHoverCapable
+  } = useTimelineThumbnail({
+    videoId,
+    videoUrl,
+    duration,
+    hoverTime,
+    isActive: previewActive
+  });
+
+  // Find if hover is close to any bookmark (within ±2.0% of timeline or ±3.0s)
   const matchedBookmark = duration > 0
     ? bookmarks.find((bm) => {
         const bmPercent = (bm.timestamp / duration) * 100;
@@ -110,20 +215,28 @@ export const Timeline: React.FC<TimelineProps> = ({
           onSeek(Math.min(duration, currentTime + 5));
         }
       }}
-      onMouseEnter={() => setIsHovering(true)}
-      onMouseLeave={() => setIsHovering(false)}
+      onMouseEnter={handleMouseEnter}
+      onMouseLeave={handleMouseLeave}
       onMouseMove={handleMouseMove}
       onMouseDown={handleMouseDown}
       className="relative w-full py-2.5 cursor-pointer group flex items-center select-none"
     >
-      {/* Tooltip on Hover */}
-      <TimeTooltip
-        time={hoverTime}
-        positionX={hoverPercent}
-        visible={isHovering && duration > 0}
-        duration={duration}
-        matchedBookmark={matchedBookmark}
-      />
+      {/* Floating Thumbnail Preview Popup (hidden on touch-only devices) */}
+      {isHoverCapable && (
+        <TimeTooltip
+          time={hoverTime}
+          mouseX={hoverX}
+          timelineWidth={timelineWidth}
+          visible={previewActive}
+          duration={duration}
+          matchedBookmark={matchedBookmark}
+          thumbnailUrl={thumbnailUrl}
+          isLoadingThumbnail={isLoadingThumbnail}
+          hasThumbnailError={hasThumbnailError}
+          isExactThumbnail={isExactThumbnail}
+          showThumbnailFrame={Boolean(videoUrl)}
+        />
+      )}
 
       {/* Background Track */}
       <div className="relative w-full h-1 group-hover:h-2 transition-all duration-150 rounded-full bg-white/20 overflow-visible">
@@ -134,7 +247,7 @@ export const Timeline: React.FC<TimelineProps> = ({
         />
 
         {/* Hover ghost highlight */}
-        {isHovering && (
+        {isHovering && isHoverCapable && (
           <div
             className="absolute top-0 left-0 bottom-0 bg-white/20 transition-all duration-75 pointer-events-none rounded-full"
             style={{ width: `${hoverPercent}%` }}

@@ -118,6 +118,8 @@ export const PlayerControls: React.FC<PlayerControlsProps> = ({
           accentColor={settings.themeAccent || '#00F0FF'}
           bookmarks={currentVideoBookmarks}
           onSelectBookmark={onSelectBookmark}
+          videoId={currentVideo?.id}
+          videoUrl={currentVideo?.url}
         />
       </div>
 
