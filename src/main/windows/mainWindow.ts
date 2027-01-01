@@ -1,10 +1,11 @@
-import { BrowserWindow, app, shell } from 'electron';
+import { BrowserWindow, app, dialog, shell } from 'electron';
 import fs from 'fs';
 import path from 'path';
 import { IPC_CHANNELS } from '../../shared/constants';
 import { WindowState } from '../../shared/types';
 import { logger } from '../services/logger';
 import { storeService } from '../services/storeService';
+import { buildLoadErrorPageUrl, resolveRendererLoadTarget } from './rendererLoader';
 
 let mainWindow: BrowserWindow | null = null;
 
@@ -23,7 +24,6 @@ export function getMainWindow(): BrowserWindow | null {
 
 export function createMainWindow(): BrowserWindow {
   const savedState = storeService.getWindowState();
-  const isDev = process.env.NODE_ENV !== 'production';
   const appIconPath = resolveAppIconPath();
 
   const defaultWidth = 1100;
@@ -119,13 +119,107 @@ export function createMainWindow(): BrowserWindow {
     mainWindow = null;
   });
 
-  // Load URL: in dev, load Vite dev server; in production, load index.html from dist
-  if (isDev && process.env.VITE_DEV_SERVER_URL) {
-    mainWindow.loadURL(process.env.VITE_DEV_SERVER_URL);
-  } else if (isDev) {
-    mainWindow.loadURL('http://localhost:3000');
+  // Renderer load error, crash, and unresponsiveness handling
+  let showingFallbackError = false;
+  const showFallbackError = (title: string, message: string, detail?: string) => {
+    if (!mainWindow || mainWindow.isDestroyed() || showingFallbackError) return;
+    showingFallbackError = true;
+    const errorUrl = buildLoadErrorPageUrl(title, message, detail);
+    mainWindow.loadURL(errorUrl).catch((err) => {
+      logger.error('Failed to display fallback error page', err);
+    });
+    if (!mainWindow.isVisible()) {
+      mainWindow.show();
+    }
+  };
+
+  mainWindow.webContents.on(
+    'did-fail-load',
+    (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+      // Ignore aborted navigations (-3) and non-main-frame resources
+      if (!isMainFrame || errorCode === -3) return;
+      logger.error(
+        `Renderer failed to load main frame (code=${errorCode}, desc=${errorDescription}, url=${validatedURL})`
+      );
+      showFallbackError(
+        'Cine Media Player failed to load',
+        'The application interface could not be loaded. Please check the diagnostic details below.',
+        `URL: ${validatedURL}\nError: ${errorDescription} (${errorCode})\nPackaged: ${app.isPackaged}`
+      );
+    }
+  );
+
+  mainWindow.webContents.on('render-process-gone', (_event, details) => {
+    logger.error(
+      `Renderer process gone (reason=${details.reason}, exitCode=${details.exitCode})`
+    );
+    if (!mainWindow || mainWindow.isDestroyed() || details.reason === 'clean-exit') return;
+    dialog
+      .showMessageBox(mainWindow, {
+        type: 'error',
+        title: 'Cine Media Player',
+        message: 'The player interface stopped unexpectedly.',
+        detail: `Reason: ${details.reason} (exit code ${details.exitCode})`,
+        buttons: ['Reload Player', 'Quit'],
+        defaultId: 0,
+        cancelId: 1
+      })
+      .then(({ response }) => {
+        if (!mainWindow || mainWindow.isDestroyed()) return;
+        if (response === 0) {
+          showingFallbackError = false;
+          mainWindow.webContents.reload();
+        } else {
+          (app as unknown as { isQuitting?: boolean }).isQuitting = true;
+          app.quit();
+        }
+      })
+      .catch(() => {});
+  });
+
+  mainWindow.on('unresponsive', () => {
+    logger.warn('Main window renderer became unresponsive.');
+  });
+
+  mainWindow.on('responsive', () => {
+    logger.info('Main window renderer became responsive again.');
+  });
+
+  // Resolve environment-aware renderer target (app.isPackaged ALWAYS uses loadFile)
+  const target = resolveRendererLoadTarget({
+    isPackaged: app.isPackaged,
+    devServerUrl: process.env.VITE_DEV_SERVER_URL,
+    nodeEnv: process.env.NODE_ENV,
+    dirname: __dirname,
+    appPath: app.getAppPath(),
+    fileExists: (candidate) => fs.existsSync(candidate)
+  });
+
+  logger.info(
+    `Renderer load config: isPackaged=${app.isPackaged}, mode=${target.mode}, htmlPath=${target.htmlPath}, htmlExists=${target.htmlExists}`
+  );
+
+  if (target.mode === 'dev-server' && target.url) {
+    logger.info(`Loading renderer from dev server: ${target.url}`);
+    mainWindow.loadURL(target.url).catch((err) => {
+      logger.error(`Failed to load dev server URL: ${target.url}`, err);
+    });
   } else {
-    mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));
+    if (!target.htmlExists) {
+      logger.error(
+        `Production renderer HTML not found. Checked: ${target.candidates.join(', ')}`
+      );
+      showFallbackError(
+        'Application files missing',
+        'The compiled interface (dist/index.html) could not be found inside the package.',
+        `Checked paths:\n${target.candidates.join('\n')}`
+      );
+    } else {
+      logger.info(`Loading production renderer file: ${target.htmlPath}`);
+      mainWindow.loadFile(target.htmlPath).catch((err) => {
+        logger.error(`Failed to load production HTML file: ${target.htmlPath}`, err);
+      });
+    }
   }
 
   return mainWindow;

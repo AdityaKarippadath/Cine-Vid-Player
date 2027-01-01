@@ -7,6 +7,11 @@ import {
   ToastMessage,
   VideoBookmark
 } from './types';
+import {
+  LibraryNavSection,
+  LibrarySettings,
+  LibraryVideoRecord
+} from './shared/types';
 import { SAMPLE_VIDEOS } from './utils/sampleMedia';
 import { parseSRT } from './utils/srtParser';
 import { parseVTT } from './utils/vttParser';
@@ -16,11 +21,19 @@ import { inspectMkvFile } from './utils/mkvInspector';
 import { cleanTitleFromFilename, generateId, isVideoFile, isSubtitleFile } from './utils/fileHelpers';
 import { formatTime } from './utils/formatTime';
 import { extensionStorage } from './utils/extensionStorage';
+import { DEFAULT_LIBRARY_SETTINGS } from './utils/smartPlaylists';
 import { useLocalStorage } from './hooks/useLocalStorage';
-import { EmptyState } from './components/EmptyState/EmptyState';
+import { useSmartLibrary } from './hooks/useSmartLibrary';
+import {
+  libraryStore,
+  libraryVideoToPlaylistItem,
+  playlistItemToLibraryVideo
+} from './services/libraryStore';
+import { SmartLibraryView } from './components/Library/SmartLibraryView';
+import { MetadataModal } from './components/Library/MetadataModal';
 import { VideoPlayer } from './components/VideoPlayer/VideoPlayer';
 import { PlaylistPanel } from './components/Playlist/PlaylistPanel';
-import { SettingsModal } from './components/Settings/SettingsModal';
+import { SettingsModal, TabType as SettingsTabType } from './components/Settings/SettingsModal';
 import { KeyboardShortcutsModal } from './components/KeyboardShortcuts/KeyboardShortcutsModal';
 import { AudioEqualizerModal } from './components/AudioEffects/AudioEqualizerModal';
 import { Toast } from './components/Common/Toast';
@@ -30,8 +43,7 @@ import {
   openNativeVideoFiles,
   openNativeFolder,
   getSingleFileInfo,
-  recordWatchHistory,
-  setPowerPlaying
+  recordWatchHistory
 } from './services/electronService';
 
 const DEFAULT_PLAYER_SETTINGS: PlayerSettings = {
@@ -63,13 +75,12 @@ const DEFAULT_SUBTITLE_SETTINGS: SubtitleSettings = {
   syncOffset: 0
 };
 
-// Gather initial bookmarks from sample videos
 const INITIAL_BOOKMARKS: VideoBookmark[] = SAMPLE_VIDEOS.flatMap(
   (video) => video.bookmarks || []
 );
 
 export default function App() {
-  // Persistence for settings & playlist
+  // Persistence for player, subtitle, and smart library settings
   const [playerSettings, setPlayerSettings] = useLocalStorage<PlayerSettings>(
     'cine_player_settings',
     DEFAULT_PLAYER_SETTINGS
@@ -80,9 +91,24 @@ export default function App() {
     DEFAULT_SUBTITLE_SETTINGS
   );
 
+  const [librarySettings, setLibrarySettings] = useLocalStorage<LibrarySettings>(
+    'cine_library_settings',
+    DEFAULT_LIBRARY_SETTINGS
+  );
+
+  // Smart Media Library State
+  const library = useSmartLibrary(librarySettings);
+  const [activeLibrarySection, setActiveLibrarySection] = useState<LibraryNavSection>('home');
+  const [editingMetadataVideo, setEditingMetadataVideo] = useState<LibraryVideoRecord | null>(null);
+
+  // Preserve original File objects for dropped local videos (MKV subtitle/diagnostics support)
+  const originalFilesRef = useRef<Map<string, File>>(new Map());
+
   // Playlist & Active Media State
   const [playlist, setPlaylist] = useState<PlaylistItem[]>(SAMPLE_VIDEOS);
+  const [isQueueShuffled, setIsQueueShuffled] = useState(false);
   const [currentVideo, setCurrentVideo] = useState<PlaylistItem | null>(null);
+  const [startAtZero, setStartAtZero] = useState(false);
   const [currentPlaybackTime, setCurrentPlaybackTime] = useState<number>(0);
   const [currentPlaybackDuration, setCurrentPlaybackDuration] = useState<number>(0);
   const seekToVideoRef = useRef<((time: number) => void) | null>(null);
@@ -97,13 +123,14 @@ export default function App() {
   const [isPlaylistOpen, setIsPlaylistOpen] = useState(false);
   const [playlistTab, setPlaylistTab] = useState<'playlist' | 'bookmarks'>('playlist');
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTabType | undefined>(undefined);
   const [isShortcutsOpen, setIsShortcutsOpen] = useState(false);
   const [isEqualizerOpen, setIsEqualizerOpen] = useState(false);
 
   // Toast notifications
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
-  const showToast = useCallback((text: string, duration: number = 2000) => {
+  const showToast = useCallback((text: string, duration: number = 2200) => {
     const id = generateId();
     setToasts((prev) => [...prev, { id, text, duration }]);
     setTimeout(() => {
@@ -113,6 +140,11 @@ export default function App() {
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const openSettings = useCallback((tab?: SettingsTabType) => {
+    setSettingsInitialTab(tab);
+    setIsSettingsOpen(true);
   }, []);
 
   // Bookmark Management Handlers
@@ -132,13 +164,14 @@ export default function App() {
       };
 
       setBookmarks((prev) => {
-        // Prevent duplicate timestamp bookmark within 1 second
         const filtered = prev.filter(
           (b) => !(b.videoId === currentVideo.id && Math.abs(b.timestamp - targetTime) < 0.8)
         );
         const updated = [...filtered, newBm];
-        // Also sync to extensionStorage
-        extensionStorage.saveBookmarks(currentVideo.id, updated.filter((b) => b.videoId === currentVideo.id));
+        extensionStorage.saveBookmarks(
+          currentVideo.id,
+          updated.filter((b) => b.videoId === currentVideo.id)
+        );
         return updated;
       });
       showToast(`Saved bookmark: "${newBm.label}"`);
@@ -183,7 +216,7 @@ export default function App() {
     setIsPlaylistOpen(true);
   }, []);
 
-  // Process Local Files (Supports dropping videos and subtitle files together, including MKV files with embedded subtitles)
+  // Process Local Files (supports videos + subtitles + MKV embedded extraction)
   const handleOpenLocalFiles = useCallback(
     async (files: FileList) => {
       const videoFiles: File[] = [];
@@ -198,7 +231,6 @@ export default function App() {
         }
       }
 
-      // Parse any dropped external subtitles (.srt, .vtt, .ass, .ssa, .sub)
       const parsedSubs: SubtitleTrack[] = [];
       for (const subFile of subFiles) {
         try {
@@ -233,6 +265,7 @@ export default function App() {
         const newItems: PlaylistItem[] = [];
 
         for (const file of videoFiles) {
+          const id = generateId();
           const objectUrl = URL.createObjectURL(file);
           const isMkv = await isMkvContainer(file);
           let embeddedSubs: SubtitleTrack[] = [];
@@ -255,10 +288,11 @@ export default function App() {
             }
           }
 
+          originalFilesRef.current.set(id, file);
           const combinedSubs = [...embeddedSubs, ...parsedSubs];
 
           newItems.push({
-            id: generateId(),
+            id,
             title: cleanTitleFromFilename(file.name),
             url: objectUrl,
             originalFile: file,
@@ -275,7 +309,11 @@ export default function App() {
           });
         }
 
+        // Index into Smart Media Library (poster queue will auto-generate frames)
+        await library.upsertVideos(newItems.map(playlistItemToLibraryVideo));
+
         setPlaylist((prev) => [...newItems, ...prev]);
+        setStartAtZero(false);
         setCurrentVideo(newItems[0]);
 
         if (totalEmbeddedSubsFound > 0) {
@@ -286,10 +324,9 @@ export default function App() {
             }`
           );
         } else {
-          showToast(`Loaded ${newItems.length} video${newItems.length > 1 ? 's' : ''}`);
+          showToast(`Added ${newItems.length} video${newItems.length > 1 ? 's' : ''} to library`);
         }
       } else if (parsedSubs.length > 0 && currentVideo) {
-        // If only subtitle file was dropped while video is playing, attach to current video
         const updatedVideo = {
           ...currentVideo,
           subtitleTracks: [...currentVideo.subtitleTracks, ...parsedSubs],
@@ -305,28 +342,87 @@ export default function App() {
         showToast('Please select a supported video or subtitle file');
       }
     },
-    [currentVideo, setSubtitleSettings, showToast]
+    [currentVideo, library, setSubtitleSettings, showToast]
+  );
+
+  // Play a video directly from the Smart Media Library
+  const handlePlayLibraryVideo = useCallback(
+    (
+      video: LibraryVideoRecord,
+      resume: boolean = true,
+      queue?: LibraryVideoRecord[],
+      shuffle: boolean = false
+    ) => {
+      if (!video.mediaUrl) {
+        showToast('Re-open this local file to play it in browser preview');
+        return;
+      }
+
+      if (queue && queue.length > 0) {
+        let items = queue.map((v) =>
+          libraryVideoToPlaylistItem(v, originalFilesRef.current, SAMPLE_VIDEOS)
+        );
+        if (shuffle) {
+          const rest = items.filter((i) => i.id !== video.id);
+          for (let i = rest.length - 1; i > 0; i--) {
+            const j = Math.floor(Math.random() * (i + 1));
+            [rest[i], rest[j]] = [rest[j], rest[i]];
+          }
+          const head = items.find((i) => i.id === video.id);
+          items = head ? [head, ...rest] : rest;
+        }
+        setIsQueueShuffled(shuffle);
+        setPlaylist(items);
+        const chosen = items.find((i) => i.id === video.id) || items[0];
+        setStartAtZero(!resume);
+        setCurrentVideo(chosen);
+        return;
+      }
+
+      const item = libraryVideoToPlaylistItem(video, originalFilesRef.current, SAMPLE_VIDEOS);
+      setPlaylist((prev) => {
+        if (prev.some((p) => p.id === item.id)) {
+          return prev.map((p) => (p.id === item.id ? item : p));
+        }
+        return [item, ...prev];
+      });
+      setIsQueueShuffled(false);
+      setStartAtZero(!resume);
+      setCurrentVideo(item);
+    },
+    [showToast]
   );
 
   // Playlist Navigation
   const handleSelectVideo = useCallback((video: PlaylistItem) => {
+    setStartAtZero(false);
     setCurrentVideo(video);
   }, []);
 
   const handleNextVideo = useCallback(() => {
     if (!currentVideo || playlist.length === 0) return;
+    if (isQueueShuffled && playlist.length > 1) {
+      const others = playlist.filter((v) => v.id !== currentVideo.id);
+      const next = others[Math.floor(Math.random() * others.length)];
+      setStartAtZero(false);
+      setCurrentVideo(next);
+      return;
+    }
     const currentIndex = playlist.findIndex((v) => v.id === currentVideo.id);
     if (currentIndex !== -1 && currentIndex < playlist.length - 1) {
+      setStartAtZero(false);
       setCurrentVideo(playlist[currentIndex + 1]);
     } else if (playerSettings.loop && playlist.length > 0) {
+      setStartAtZero(false);
       setCurrentVideo(playlist[0]);
     }
-  }, [currentVideo, playlist, playerSettings.loop]);
+  }, [currentVideo, playlist, playerSettings.loop, isQueueShuffled]);
 
   const handlePrevVideo = useCallback(() => {
     if (!currentVideo || playlist.length === 0) return;
     const currentIndex = playlist.findIndex((v) => v.id === currentVideo.id);
     if (currentIndex > 0) {
+      setStartAtZero(false);
       setCurrentVideo(playlist[currentIndex - 1]);
     }
   }, [currentVideo, playlist]);
@@ -336,12 +432,16 @@ export default function App() {
     setCurrentVideo((curr) => (curr?.id === id ? null : curr));
   }, []);
 
-  const handleRenamePlaylistItem = useCallback((id: string, newTitle: string) => {
-    setPlaylist((prev) =>
-      prev.map((item) => (item.id === id ? { ...item, title: newTitle } : item))
-    );
-    setCurrentVideo((curr) => (curr?.id === id ? { ...curr, title: newTitle } : curr));
-  }, []);
+  const handleRenamePlaylistItem = useCallback(
+    (id: string, newTitle: string) => {
+      setPlaylist((prev) =>
+        prev.map((item) => (item.id === id ? { ...item, title: newTitle } : item))
+      );
+      setCurrentVideo((curr) => (curr?.id === id ? { ...curr, title: newTitle } : curr));
+      library.updateVideo(id, { title: newTitle });
+    },
+    [library]
+  );
 
   const handleReorderPlaylist = useCallback((fromIndex: number, toIndex: number) => {
     setPlaylist((prev) => {
@@ -352,7 +452,8 @@ export default function App() {
     });
   }, []);
 
-  const handleAddSampleVideos = useCallback(() => {
+  const handleAddSampleVideos = useCallback(async () => {
+    await library.seedSamples();
     setPlaylist((prev) => {
       const existingIds = new Set(prev.map((i) => i.id));
       const newSamples = SAMPLE_VIDEOS.filter((s) => !existingIds.has(s.id));
@@ -361,16 +462,15 @@ export default function App() {
     if (!currentVideo && SAMPLE_VIDEOS.length > 0) {
       setCurrentVideo(SAMPLE_VIDEOS[0]);
     }
-    showToast('Loaded 4 open-source sample movies');
-  }, [currentVideo, showToast]);
+    showToast('Loaded open-source sample movies');
+  }, [currentVideo, library, showToast]);
 
   const handleClearPlaylist = useCallback(() => {
     setPlaylist([]);
     setCurrentVideo(null);
-    showToast('Playlist cleared');
+    showToast('Active queue cleared');
   }, [showToast]);
 
-  // Subtitle track selection
   const handleSelectSubtitleTrack = useCallback(
     (trackId: string | null) => {
       if (!currentVideo) return;
@@ -400,22 +500,39 @@ export default function App() {
     [currentVideo, showToast]
   );
 
-  // Add native playlist items (from Native File dialog, Folder picker, or OS File Open)
   const handleAddNativePlaylistItems = useCallback(
-    (items: PlaylistItem[]) => {
+    async (items: PlaylistItem[]) => {
       if (!items || items.length === 0) return;
+      await library.upsertVideos(items.map(playlistItemToLibraryVideo));
       setPlaylist((prev) => [...items, ...prev]);
+      setStartAtZero(false);
       setCurrentVideo(items[0]);
-      showToast(`Added ${items.length} file${items.length > 1 ? 's' : ''} to playlist`);
+      showToast(`Added ${items.length} file${items.length > 1 ? 's' : ''} to library`);
     },
-    [showToast]
+    [library, showToast]
   );
 
-  // Handle native file double-click or CLI opening from Electron
+  const handleReportVideoMetadata = useCallback(
+    (videoId: string, meta: { duration: number; width: number; height: number }) => {
+      const target = library.videos.find((v) => v.id === videoId);
+      if (!target) return;
+      const updates: Partial<LibraryVideoRecord> = {};
+      if (meta.duration > 0 && Math.abs((target.duration || 0) - meta.duration) > 1) {
+        updates.duration = meta.duration;
+      }
+      if (meta.width > 0 && target.width !== meta.width) updates.width = meta.width;
+      if (meta.height > 0 && target.height !== meta.height) updates.height = meta.height;
+      if (Object.keys(updates).length > 0) {
+        library.updateVideo(videoId, updates);
+      }
+    },
+    [library]
+  );
+
+  // Electron native file-open & menu events
   useEffect(() => {
     if (!isElectron() || !window.electronAPI) return;
 
-    // Listen for files opened via OS association or CLI
     const cleanupFileOpened = window.electronAPI.onFileOpened(async (files) => {
       if (!files) return;
       const paths = Array.isArray(files) ? files : [files];
@@ -424,32 +541,30 @@ export default function App() {
       for (const p of paths) {
         if (typeof p === 'string' && p.trim()) {
           const item = await getSingleFileInfo(p);
-          if (item) {
-            newItems.push(item);
-          }
+          if (item) newItems.push(item);
         }
       }
 
       if (newItems.length > 0) {
+        await library.upsertVideos(newItems.map(playlistItemToLibraryVideo));
         setPlaylist((prev) => [...newItems, ...prev]);
         setCurrentVideo(newItems[0]);
         showToast(`Opened: ${newItems[0].title}`);
       }
     });
 
-    // Listen for native application menu actions
     const cleanupMenu = window.electronAPI.onMenuAction(async (action) => {
       switch (action) {
         case 'open-file': {
           const files = await openNativeVideoFiles();
-          if (files.length > 0) {
-            handleAddNativePlaylistItems(files);
-          }
+          if (files.length > 0) handleAddNativePlaylistItems(files);
           break;
         }
         case 'open-folder': {
           const res = await openNativeFolder();
-          if (res.items.length > 0) {
+          if (res.folder?.path) {
+            await library.addFolder(res.folder.path, res.folder.name);
+          } else if (res.items.length > 0) {
             handleAddNativePlaylistItems(res.items);
           }
           break;
@@ -461,7 +576,7 @@ export default function App() {
           handlePrevVideo();
           break;
         case 'open-settings':
-          setIsSettingsOpen(true);
+          openSettings();
           break;
         case 'open-shortcuts':
           setIsShortcutsOpen(true);
@@ -476,7 +591,7 @@ export default function App() {
           handleOpenBookmarksPanel();
           break;
         case 'about':
-          setIsSettingsOpen(true);
+          openSettings('desktop');
           break;
         default:
           break;
@@ -493,13 +608,18 @@ export default function App() {
     handlePrevVideo,
     handleOpenPlaylistPanel,
     handleOpenBookmarksPanel,
+    library,
+    openSettings,
     showToast
   ]);
 
-  // Sync watch history and display sleep blocker when video playback is active
+  // Keep legacy watch history sync in Electron store
   useEffect(() => {
-    if (currentVideo && currentPlaybackTime > 0) {
-      const isCompleted = currentPlaybackDuration > 0 && currentPlaybackTime / currentPlaybackDuration >= 0.9;
+    if (currentVideo && currentPlaybackTime > 0 && isElectron()) {
+      const isCompleted =
+        currentPlaybackDuration > 0 &&
+        currentPlaybackTime / currentPlaybackDuration >=
+          librarySettings.completionThresholdPercent / 100;
       recordWatchHistory({
         filePath: currentVideo.originalFile?.name || currentVideo.url,
         title: currentVideo.title,
@@ -508,26 +628,92 @@ export default function App() {
         completed: isCompleted
       }).catch(() => {});
     }
-  }, [currentVideo, currentPlaybackTime, currentPlaybackDuration]);
+  }, [currentVideo, currentPlaybackTime, currentPlaybackDuration, librarySettings.completionThresholdPercent]);
+
+  const activeSavedPlayback = currentVideo ? library.historyMap.get(currentVideo.id) : undefined;
 
   return (
     <div className="w-full h-screen bg-[#050505] text-white flex flex-col font-sans overflow-hidden select-none">
-      {/* Native Desktop Title Bar with Window Controls & Status */}
+      {/* Native Desktop Title Bar */}
       <TitleBar
-        title={currentVideo ? currentVideo.title : 'Desktop Media Engine'}
-        onOpenSettings={() => setIsSettingsOpen(true)}
+        title={currentVideo ? currentVideo.title : 'Smart Media Library'}
+        onOpenSettings={() => openSettings()}
         onOpenShortcuts={() => setIsShortcutsOpen(true)}
       />
 
       {/* Toast Overlay */}
       <Toast toasts={toasts} onDismiss={dismissToast} />
 
-      {/* Main View: Empty State vs Video Player */}
+      {/* Main View: Smart Media Library vs Video Player */}
       {!currentVideo ? (
-        <EmptyState
+        <SmartLibraryView
+          activeSection={activeLibrarySection}
+          onSelectSection={setActiveLibrarySection}
+          videos={library.videos}
+          playbackHistory={library.playbackHistory}
+          historyMap={library.historyMap}
+          folders={library.folders}
+          playlists={library.playlists}
+          playlistVideos={library.playlistVideos}
+          scanProgress={library.scanProgress}
+          isLoading={library.isLoading}
+          error={library.error}
+          settings={librarySettings}
+          onUpdateSettings={(patch) =>
+            setLibrarySettings((prev) => ({ ...prev, ...patch }))
+          }
+          onPlayVideo={handlePlayLibraryVideo}
           onOpenFiles={handleOpenLocalFiles}
-          onAddPlaylistItems={handleAddNativePlaylistItems}
-          onOpenSettings={() => setIsSettingsOpen(true)}
+          onAddNativeItems={handleAddNativePlaylistItems}
+          onAddFolder={async (path, name) => {
+            const f = await library.addFolder(path, name);
+            showToast(`Added folder "${f.name}"`);
+            return f;
+          }}
+          onScanAll={library.scanAll}
+          onCancelScan={library.cancelScan}
+          onDismissScanProgress={library.dismissScanProgress}
+          onToggleFavorite={(id) => {
+            library.toggleFavorite(id);
+          }}
+          onSetWatched={(id, watched) => {
+            library.setWatched(id, watched);
+            showToast(watched ? 'Marked as watched' : 'Marked as unwatched');
+          }}
+          onDeleteVideo={(id) => {
+            library.deleteVideo(id);
+            showToast('Removed from library');
+          }}
+          onDeletePlayback={(id) => {
+            library.deletePlayback(id);
+            showToast('Removed from history');
+          }}
+          onClearPlayback={() => {
+            library.clearPlayback();
+            showToast('Playback history cleared');
+          }}
+          onEditMetadata={(video) => setEditingMetadataVideo(video)}
+          onRevealInFolder={(filePath) => {
+            libraryStore.revealInFolder(filePath);
+          }}
+          onCreatePlaylist={async (pl) => {
+            const created = await library.createPlaylist(pl);
+            showToast(`Created playlist "${created.name}"`);
+            return created;
+          }}
+          onUpdatePlaylist={library.updatePlaylist}
+          onDeletePlaylist={async (id) => {
+            await library.deletePlaylist(id);
+            showToast('Playlist deleted');
+          }}
+          onAddToPlaylist={async (plId, vidIds) => {
+            await library.addToPlaylist(plId, vidIds);
+            showToast('Added to playlist');
+          }}
+          onRemoveFromPlaylist={library.removeFromPlaylist}
+          onReorderPlaylist={library.reorderPlaylist}
+          onSeedSamples={handleAddSampleVideos}
+          onOpenSettings={() => openSettings()}
           onOpenShortcuts={() => setIsShortcutsOpen(true)}
         />
       ) : (
@@ -536,6 +722,9 @@ export default function App() {
           playlist={playlist}
           settings={playerSettings}
           subtitleSettings={subtitleSettings}
+          librarySettings={librarySettings}
+          savedPlayback={activeSavedPlayback}
+          startAtZero={startAtZero}
           bookmarks={bookmarks}
           onBackToLibrary={() => setCurrentVideo(null)}
           onSelectVideo={handleSelectVideo}
@@ -563,7 +752,7 @@ export default function App() {
               seekToVideoRef.current(bm.timestamp);
             }
           }}
-          onToggleSettings={() => setIsSettingsOpen(!isSettingsOpen)}
+          onToggleSettings={() => openSettings()}
           onToggleEqualizer={() => setIsEqualizerOpen(!isEqualizerOpen)}
           onToggleShortcuts={() => setIsShortcutsOpen(!isShortcutsOpen)}
           onShowToast={showToast}
@@ -571,6 +760,10 @@ export default function App() {
             setCurrentPlaybackTime(t);
             setCurrentPlaybackDuration(d);
           }}
+          onSavePlaybackProgress={(rec) => {
+            library.savePlayback(rec);
+          }}
+          onReportVideoMetadata={handleReportVideoMetadata}
           onRegisterSeek={(seekFn) => {
             seekToVideoRef.current = seekFn;
           }}
@@ -588,9 +781,7 @@ export default function App() {
         bookmarks={bookmarks}
         initialTab={playlistTab}
         onSeek={(time) => {
-          if (seekToVideoRef.current) {
-            seekToVideoRef.current(time);
-          }
+          if (seekToVideoRef.current) seekToVideoRef.current(time);
         }}
         onSelectVideo={(video) => {
           handleSelectVideo(video);
@@ -610,21 +801,53 @@ export default function App() {
         onShowToast={showToast}
       />
 
+      {/* Metadata Editor & Optional TMDB Enrichment Modal */}
+      <MetadataModal
+        isOpen={Boolean(editingMetadataVideo)}
+        video={editingMetadataVideo}
+        librarySettings={librarySettings}
+        onClose={() => setEditingMetadataVideo(null)}
+        onSave={async (videoId, updates) => {
+          await library.updateVideo(videoId, updates);
+          showToast('Metadata saved');
+        }}
+        onOpenMetadataSettings={() => {
+          setEditingMetadataVideo(null);
+          openSettings('metadata');
+        }}
+      />
+
       {/* Settings Modal */}
       <SettingsModal
         isOpen={isSettingsOpen}
         onClose={() => setIsSettingsOpen(false)}
         playerSettings={playerSettings}
         subtitleSettings={subtitleSettings}
+        librarySettings={librarySettings}
+        folders={library.folders}
+        initialTab={settingsInitialTab}
         onUpdatePlayerSettings={(newSettings) =>
           setPlayerSettings((prev) => ({ ...prev, ...newSettings }))
         }
         onUpdateSubtitleSettings={(newSettings) =>
           setSubtitleSettings((prev) => ({ ...prev, ...newSettings }))
         }
+        onUpdateLibrarySettings={(newSettings) =>
+          setLibrarySettings((prev) => ({ ...prev, ...newSettings }))
+        }
+        onAddFolder={async (folderPath, name) => {
+          const f = await library.addFolder(folderPath, name);
+          showToast(`Added folder "${f.name}"`);
+        }}
+        onRemoveFolder={async (folderId) => {
+          await library.removeFolder(folderId);
+          showToast('Folder removed');
+        }}
+        onScanAll={library.scanAll}
         onResetDefaults={() => {
           setPlayerSettings(DEFAULT_PLAYER_SETTINGS);
           setSubtitleSettings(DEFAULT_SUBTITLE_SETTINGS);
+          setLibrarySettings(DEFAULT_LIBRARY_SETTINGS);
           showToast('Settings reset to defaults');
         }}
       />

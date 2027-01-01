@@ -29,12 +29,17 @@ import { AudioVisualizerOverlay } from './AudioVisualizerOverlay';
 import { MkvDiagnosticsModal } from './MkvDiagnosticsModal';
 import { inspectMkvFile, MkvDiagnosticReport } from '../../utils/mkvInspector';
 import { remuxMkvToMp4 } from '../../utils/mkvRemuxer';
+import { LibrarySettings, PlaybackHistoryRecord } from '../../shared/types';
+import { evaluatePlaybackCompletion } from '../../utils/smartPlaylists';
 
 interface VideoPlayerProps {
   currentVideo: PlaylistItem | null;
   playlist: PlaylistItem[];
   settings: PlayerSettings;
   subtitleSettings: SubtitleSettings;
+  librarySettings?: LibrarySettings;
+  savedPlayback?: PlaybackHistoryRecord;
+  startAtZero?: boolean;
   bookmarks?: VideoBookmark[];
   onBackToLibrary: () => void;
   onSelectVideo: (video: PlaylistItem) => void;
@@ -55,6 +60,8 @@ interface VideoPlayerProps {
   onToggleShortcuts: () => void;
   onShowToast: (text: string) => void;
   onTimeUpdate?: (currentTime: number, duration: number) => void;
+  onSavePlaybackProgress?: (record: PlaybackHistoryRecord) => void;
+  onReportVideoMetadata?: (videoId: string, meta: { duration: number; width: number; height: number }) => void;
   onRegisterSeek?: (seekFn: (time: number) => void) => void;
 }
 
@@ -63,6 +70,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   playlist,
   settings,
   subtitleSettings,
+  librarySettings,
+  savedPlayback,
+  startAtZero = false,
   bookmarks = [],
   onBackToLibrary,
   onSelectVideo,
@@ -83,10 +93,18 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   onToggleShortcuts,
   onShowToast,
   onTimeUpdate,
+  onSavePlaybackProgress,
+  onReportVideoMetadata,
   onRegisterSeek
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const controlsTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  const watchedSecondsRef = useRef<number>(0);
+  const lastSampledTimeRef = useRef<number>(0);
+  const lastSavedWallTimeRef = useRef<number>(0);
+  const activeVideoRef = useRef<PlaylistItem | null>(currentVideo);
+  const latestProgressRef = useRef<{ time: number; duration: number }>({ time: 0, duration: 0 });
+  const reportedMetaVideoIdRef = useRef<string | null>(null);
 
   const [controlsVisible, setControlsVisible] = useState(true);
   const [contextMenuPos, setContextMenuPos] = useState<{ x: number; y: number } | null>(null);
@@ -213,10 +231,99 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     }
   }, [currentVideo, onShowToast, videoRef]);
 
-  // Keep parent in sync with active playback time & duration
+  // Flush playback history helper
+  const flushPlaybackHistory = useCallback(
+    (force = false) => {
+      const vid = activeVideoRef.current;
+      if (!vid || !onSavePlaybackProgress) return;
+      const { time, duration: dur } = latestProgressRef.current;
+      if (time < 0.5 && !force) return;
+
+      const evaluation = evaluatePlaybackCompletion({
+        position: time,
+        duration: dur,
+        watchedSeconds: watchedSecondsRef.current,
+        thresholdPercent: librarySettings?.completionThresholdPercent ?? 90,
+        autoMarkWatched: librarySettings?.autoMarkWatched ?? true,
+        previouslyCompleted: savedPlayback?.completionStatus === 'completed'
+      });
+
+      const record: PlaybackHistoryRecord = {
+        id: `ph_${vid.id}`,
+        videoId: vid.id,
+        playbackPosition: Math.max(0, time),
+        duration: dur > 0 ? dur : savedPlayback?.duration || 0,
+        watchedSeconds: watchedSecondsRef.current,
+        completionStatus: evaluation.completionStatus,
+        lastUpdated: Date.now()
+      };
+      onSavePlaybackProgress(record);
+      lastSavedWallTimeRef.current = Date.now();
+    },
+    [librarySettings?.autoMarkWatched, librarySettings?.completionThresholdPercent, onSavePlaybackProgress, savedPlayback?.completionStatus, savedPlayback?.duration]
+  );
+
+  // Reset tracking when active video changes & flush previous video
   useEffect(() => {
+    activeVideoRef.current = currentVideo;
+    watchedSecondsRef.current = savedPlayback?.watchedSeconds || 0;
+    lastSampledTimeRef.current = 0;
+    lastSavedWallTimeRef.current = 0;
+    latestProgressRef.current = { time: 0, duration: 0 };
+    reportedMetaVideoIdRef.current = null;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentVideo?.id]);
+
+  // Accumulate real watched seconds (ignores jumps > 2.5s) and save every ~7s
+  useEffect(() => {
+    latestProgressRef.current = { time: currentTime, duration };
     onTimeUpdate?.(currentTime, duration);
-  }, [currentTime, duration, onTimeUpdate]);
+
+    if (isPlaying) {
+      const delta = currentTime - lastSampledTimeRef.current;
+      if (delta > 0 && delta <= 2.5) {
+        watchedSecondsRef.current += delta;
+      }
+      if (Date.now() - lastSavedWallTimeRef.current >= 7000 && currentTime >= 1) {
+        flushPlaybackHistory(false);
+      }
+    }
+    lastSampledTimeRef.current = currentTime;
+  }, [currentTime, duration, isPlaying, onTimeUpdate, flushPlaybackHistory]);
+
+  // Flush on pause
+  useEffect(() => {
+    if (!isPlaying && latestProgressRef.current.time >= 1) {
+      flushPlaybackHistory(false);
+    }
+  }, [isPlaying, flushPlaybackHistory]);
+
+  // Flush on unmount and window close/unload
+  useEffect(() => {
+    const handleBeforeUnload = () => flushPlaybackHistory(false);
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => {
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      flushPlaybackHistory(false);
+    };
+  }, [flushPlaybackHistory]);
+
+  // Report discovered duration & dimensions back to Smart Media Library
+  useEffect(() => {
+    if (
+      currentVideo &&
+      duration > 0 &&
+      reportedMetaVideoIdRef.current !== currentVideo.id &&
+      onReportVideoMetadata
+    ) {
+      reportedMetaVideoIdRef.current = currentVideo.id;
+      onReportVideoMetadata(currentVideo.id, {
+        duration,
+        width: videoWidth,
+        height: videoHeight
+      });
+    }
+  }, [currentVideo, duration, videoWidth, videoHeight, onReportVideoMetadata]);
 
   // Expose active player seekTo function to parent
   useEffect(() => {
@@ -234,19 +341,42 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
   // Check saved playback position when video changes
   useEffect(() => {
-    if (!currentVideo || !settings.autoResume) {
+    if (!currentVideo || !settings.autoResume || startAtZero) {
       setResumePrompt({ show: false, savedTime: 0 });
+      return;
+    }
+
+    const applySaved = (savedTime: number) => {
+      if (savedTime <= 2) {
+        setResumePrompt({ show: false, savedTime: 0 });
+        return;
+      }
+      if (librarySettings?.resumeConfirmation === false) {
+        seekTo(savedTime);
+        setResumePrompt({ show: false, savedTime: 0 });
+      } else {
+        setResumePrompt({ show: true, savedTime });
+      }
+    };
+
+    if (
+      savedPlayback &&
+      savedPlayback.completionStatus === 'in-progress' &&
+      savedPlayback.playbackPosition > 2
+    ) {
+      applySaved(savedPlayback.playbackPosition);
       return;
     }
 
     extensionStorage.getPlaybackPosition(currentVideo.id).then((saved) => {
       if (saved && saved > 10) {
-        setResumePrompt({ show: true, savedTime: saved });
+        applySaved(saved);
       } else {
         setResumePrompt({ show: false, savedTime: 0 });
       }
     });
-  }, [currentVideo, settings.autoResume]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentVideo?.id, settings.autoResume, startAtZero, librarySettings?.resumeConfirmation]);
 
   // Handle Controls Auto-hide on mouse inactivity
   const showControlsTemporarily = useCallback(() => {
@@ -498,8 +628,18 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         }}
         onStartOver={() => {
           seekTo(0);
+          watchedSecondsRef.current = 0;
           if (currentVideo) {
             extensionStorage.clearPlaybackPosition(currentVideo.id);
+            onSavePlaybackProgress?.({
+              id: `ph_${currentVideo.id}`,
+              videoId: currentVideo.id,
+              playbackPosition: 0,
+              duration: duration || savedPlayback?.duration || 0,
+              watchedSeconds: 0,
+              completionStatus: 'unwatched',
+              lastUpdated: Date.now()
+            });
           }
           setResumePrompt({ show: false, savedTime: 0 });
           play();

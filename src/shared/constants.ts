@@ -49,6 +49,7 @@ export const IPC_CHANNELS = {
   FS_GET_FILE_INFO: 'fs:get-file-info',
   FS_GET_MEDIA_URL: 'fs:get-media-url',
   FS_READ_SUBTITLE_FILE: 'fs:read-subtitle-file',
+  FS_REVEAL_IN_FOLDER: 'fs:reveal-in-folder',
 
   // App & Power
   APP_GET_INFO: 'app:get-info',
@@ -65,6 +66,30 @@ export const IPC_CHANNELS = {
   STORE_GET_LIBRARY_FOLDERS: 'store:get-library-folders',
   STORE_ADD_LIBRARY_FOLDER: 'store:add-library-folder',
   STORE_REMOVE_LIBRARY_FOLDER: 'store:remove-library-folder',
+
+  // Smart Media Library Database & Scanner
+  LIB_GET_SNAPSHOT: 'library:get-snapshot',
+  LIB_UPSERT_VIDEOS: 'library:upsert-videos',
+  LIB_UPDATE_VIDEO: 'library:update-video',
+  LIB_DELETE_VIDEO: 'library:delete-video',
+  LIB_SAVE_PLAYBACK: 'library:save-playback',
+  LIB_DELETE_PLAYBACK: 'library:delete-playback',
+  LIB_CLEAR_PLAYBACK: 'library:clear-playback',
+  LIB_ADD_FOLDER: 'library:add-folder',
+  LIB_REMOVE_FOLDER: 'library:remove-folder',
+  LIB_SCAN_FOLDER: 'library:scan-folder',
+  LIB_SCAN_ALL: 'library:scan-all',
+  LIB_CANCEL_SCAN: 'library:cancel-scan',
+  LIB_SAVE_THUMBNAIL: 'library:save-thumbnail',
+  LIB_DELETE_THUMBNAIL: 'library:delete-thumbnail',
+  LIB_CREATE_PLAYLIST: 'library:create-playlist',
+  LIB_UPDATE_PLAYLIST: 'library:update-playlist',
+  LIB_DELETE_PLAYLIST: 'library:delete-playlist',
+  LIB_ADD_TO_PLAYLIST: 'library:add-to-playlist',
+  LIB_REMOVE_FROM_PLAYLIST: 'library:remove-from-playlist',
+  LIB_REORDER_PLAYLIST: 'library:reorder-playlist',
+  LIB_SCAN_PROGRESS: 'library:scan-progress',
+  LIB_UPDATED: 'library:updated',
 
   // Events & Updater
   MENU_ACTION: 'app:menu-action',

@@ -15,24 +15,47 @@ import {
   Monitor,
   RefreshCw,
   Pin,
-  Maximize2
+  Library,
+  Sparkles,
+  FolderPlus,
+  Trash2,
+  Eye,
+  EyeOff
 } from 'lucide-react';
 import { Modal } from '../Common/Modal';
 import { PlayerSettings, SubtitleSettings, SubtitleSize, SubtitlePosition, SubtitleFont, AspectRatioMode } from '../../types';
-import { AppInfo, UpdateStatus } from '../../shared/types';
-import { isElectron, setAlwaysOnTop, getAlwaysOnTop } from '../../services/electronService';
+import {
+  AppInfo,
+  ArtworkPreference,
+  LibraryFolder,
+  LibraryGridSize,
+  LibrarySettings,
+  LibrarySortField,
+  LibraryViewMode,
+  PosterAspectRatio,
+  SortDirection,
+  UpdateStatus
+} from '../../shared/types';
+import { isElectron, setAlwaysOnTop, getAlwaysOnTop, openNativeFolder } from '../../services/electronService';
 
 interface SettingsModalProps {
   isOpen: boolean;
   onClose: () => void;
   playerSettings: PlayerSettings;
   subtitleSettings: SubtitleSettings;
+  librarySettings?: LibrarySettings;
+  folders?: LibraryFolder[];
+  initialTab?: TabType;
   onUpdatePlayerSettings: (newSettings: Partial<PlayerSettings>) => void;
   onUpdateSubtitleSettings: (newSettings: Partial<SubtitleSettings>) => void;
+  onUpdateLibrarySettings?: (newSettings: Partial<LibrarySettings>) => void;
+  onAddFolder?: (folderPath: string, name?: string) => Promise<unknown>;
+  onRemoveFolder?: (folderId: string) => Promise<unknown>;
+  onScanAll?: () => Promise<unknown>;
   onResetDefaults: () => void;
 }
 
-type TabType = 'player' | 'subtitles' | 'appearance' | 'shortcuts' | 'desktop' | 'extension';
+export type TabType = 'player' | 'library' | 'metadata' | 'subtitles' | 'appearance' | 'shortcuts' | 'desktop' | 'extension';
 
 const ACCENT_PRESETS = [
   { name: 'Electric Cyan', value: '#00F0FF' },
@@ -47,15 +70,29 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onClose,
   playerSettings,
   subtitleSettings,
+  librarySettings,
+  folders = [],
+  initialTab,
   onUpdatePlayerSettings,
   onUpdateSubtitleSettings,
+  onUpdateLibrarySettings,
+  onAddFolder,
+  onRemoveFolder,
+  onScanAll,
   onResetDefaults
 }) => {
-  const [activeTab, setActiveTab] = useState<TabType>('player');
+  const [activeTab, setActiveTab] = useState<TabType>(initialTab || 'player');
+  const [showApiKey, setShowApiKey] = useState(false);
   const [isAlwaysOnTopState, setIsAlwaysOnTopState] = useState(false);
   const [appInfo, setAppInfo] = useState<AppInfo | null>(null);
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
   const [isCheckingUpdate, setIsCheckingUpdate] = useState(false);
+
+  useEffect(() => {
+    if (isOpen && initialTab) {
+      setActiveTab(initialTab);
+    }
+  }, [isOpen, initialTab]);
 
   useEffect(() => {
     if (isElectron()) {
@@ -105,6 +142,32 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         >
           <Sliders className="w-3.5 h-3.5" />
           <span>Playback</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveTab('library')}
+          className={`flex items-center gap-2 px-3 py-1.5 rounded-lg font-medium transition-colors whitespace-nowrap ${
+            activeTab === 'library'
+              ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/30 font-semibold'
+              : 'text-gray-400 hover:text-white hover:bg-white/5'
+          }`}
+        >
+          <Library className="w-3.5 h-3.5" />
+          <span>Library</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveTab('metadata')}
+          className={`flex items-center gap-2 px-3 py-1.5 rounded-lg font-medium transition-colors whitespace-nowrap ${
+            activeTab === 'metadata'
+              ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/30 font-semibold'
+              : 'text-gray-400 hover:text-white hover:bg-white/5'
+          }`}
+        >
+          <Sparkles className="w-3.5 h-3.5" />
+          <span>Metadata</span>
         </button>
 
         <button
@@ -370,6 +433,291 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <option value="fill">Fill (Stretch)</option>
             </select>
           </div>
+
+          {/* Resume confirmation & completion rules */}
+          {librarySettings && onUpdateLibrarySettings && (
+            <div className="p-3.5 rounded-xl bg-white/5 border border-white/5 space-y-3">
+              <div className="flex items-center justify-between">
+                <div>
+                  <div className="font-semibold text-white">Resume Confirmation Prompt</div>
+                  <div className="text-gray-400 text-[11px]">
+                    Ask before resuming saved playback instead of jumping automatically
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={librarySettings.resumeConfirmation}
+                  onChange={(e) => onUpdateLibrarySettings({ resumeConfirmation: e.target.checked })}
+                  className="w-4 h-4 accent-cyan-500 cursor-pointer"
+                />
+              </div>
+
+              <div className="flex items-center justify-between pt-2 border-t border-white/5">
+                <div>
+                  <div className="font-semibold text-white">Auto Mark as Watched</div>
+                  <div className="text-gray-400 text-[11px]">
+                    Mark video watched after genuine playback reaches threshold
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={librarySettings.autoMarkWatched}
+                  onChange={(e) => onUpdateLibrarySettings({ autoMarkWatched: e.target.checked })}
+                  className="w-4 h-4 accent-cyan-500 cursor-pointer"
+                />
+              </div>
+
+              <div className="space-y-1.5 pt-2 border-t border-white/5">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="font-semibold text-white">Completion Threshold</span>
+                  <span className="font-mono-time text-cyan-300 font-bold">
+                    {librarySettings.completionThresholdPercent}%
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={80}
+                  max={98}
+                  step={1}
+                  value={librarySettings.completionThresholdPercent}
+                  onChange={(e) =>
+                    onUpdateLibrarySettings({ completionThresholdPercent: Number(e.target.value) })
+                  }
+                  className="w-full h-1.5 rounded-lg appearance-none bg-white/20 accent-cyan-400 cursor-pointer"
+                />
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TAB CONTENT: LIBRARY */}
+      {activeTab === 'library' && librarySettings && onUpdateLibrarySettings && (
+        <div className="space-y-4 text-xs">
+          {/* Managed folders */}
+          <div className="p-3.5 rounded-xl bg-white/5 border border-white/5 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <div className="font-semibold text-white">Library Folders</div>
+                <div className="text-gray-400 text-[11px]">
+                  Watched directories indexed recursively for local videos
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5">
+                {onScanAll && isElectron() && (
+                  <button
+                    type="button"
+                    onClick={() => onScanAll()}
+                    className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-gray-200 font-semibold flex items-center gap-1"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    Rescan
+                  </button>
+                )}
+                {isElectron() && onAddFolder && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const res = await openNativeFolder();
+                      if (res.folder?.path) {
+                        await onAddFolder(res.folder.path, res.folder.name);
+                      }
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-500/30 text-cyan-300 font-semibold flex items-center gap-1"
+                  >
+                    <FolderPlus className="w-3 h-3" />
+                    Add Folder
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {folders.length === 0 ? (
+              <div className="p-3 rounded-lg bg-black/40 border border-white/5 text-[11px] text-gray-400">
+                {isElectron()
+                  ? 'No library folders configured yet. Add a folder to automatically index and watch for new videos.'
+                  : 'Folder watching runs inside the desktop app. In browser preview, drag and drop local videos directly into the library.'}
+              </div>
+            ) : (
+              <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                {folders.map((folder) => (
+                  <div
+                    key={folder.id}
+                    className="flex items-center justify-between gap-2 p-2 rounded-lg bg-black/40 border border-white/5"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-semibold text-white truncate">{folder.name}</div>
+                      <div className="text-[10px] text-gray-500 font-mono-time truncate">
+                        {folder.path} ({folder.fileCount} videos)
+                      </div>
+                    </div>
+                    {onRemoveFolder && (
+                      <button
+                        type="button"
+                        aria-label={`Remove folder ${folder.name}`}
+                        onClick={() => onRemoveFolder(folder.id)}
+                        className="p-1.5 rounded-lg text-gray-500 hover:text-red-400 hover:bg-red-500/10"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="flex items-center justify-between p-3 rounded-xl bg-white/5 border border-white/5">
+            <div>
+              <div className="font-semibold text-white">Automatic Folder Scanning</div>
+              <div className="text-gray-400 text-[11px]">Periodically rescan folders in desktop mode</div>
+            </div>
+            <input
+              type="checkbox"
+              checked={librarySettings.autoScan}
+              onChange={(e) => onUpdateLibrarySettings({ autoScan: e.target.checked })}
+              className="w-4 h-4 accent-cyan-500 cursor-pointer"
+            />
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+            <div className="p-3 rounded-xl bg-white/5 border border-white/5 space-y-1.5">
+              <label htmlFor="scan-interval" className="font-semibold text-white block">
+                Scan Interval (min)
+              </label>
+              <input
+                id="scan-interval"
+                type="number"
+                min={5}
+                max={240}
+                value={librarySettings.scanIntervalMinutes}
+                onChange={(e) =>
+                  onUpdateLibrarySettings({
+                    scanIntervalMinutes: Math.max(5, Math.min(240, Number(e.target.value) || 30))
+                  })
+                }
+                className="w-full bg-black/60 border border-white/10 rounded-lg px-2.5 py-1.5 text-cyan-300 font-mono-time"
+              />
+            </div>
+
+            <div className="p-3 rounded-xl bg-white/5 border border-white/5 space-y-1.5">
+              <label htmlFor="thumb-quality" className="font-semibold text-white block">
+                Thumbnail Quality
+              </label>
+              <select
+                id="thumb-quality"
+                value={librarySettings.thumbnailQuality}
+                onChange={(e) =>
+                  onUpdateLibrarySettings({
+                    thumbnailQuality: e.target.value as 'low' | 'medium' | 'high'
+                  })
+                }
+                className="w-full bg-black/60 border border-white/10 rounded-lg px-2.5 py-1.5 text-cyan-300"
+              >
+                <option value="low">Low (Fast)</option>
+                <option value="medium">Medium</option>
+                <option value="high">High (Crisp)</option>
+              </select>
+            </div>
+
+            <div className="p-3 rounded-xl bg-white/5 border border-white/5 space-y-1.5">
+              <label htmlFor="thumb-jobs" className="font-semibold text-white block">
+                Max Thumbnail Jobs
+              </label>
+              <select
+                id="thumb-jobs"
+                value={librarySettings.maxConcurrentThumbnailJobs}
+                onChange={(e) =>
+                  onUpdateLibrarySettings({
+                    maxConcurrentThumbnailJobs: Number(e.target.value)
+                  })
+                }
+                className="w-full bg-black/60 border border-white/10 rounded-lg px-2.5 py-1.5 text-cyan-300 font-mono-time"
+              >
+                {[1, 2, 3, 4].map((n) => (
+                  <option key={n} value={n}>
+                    {n} parallel
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TAB CONTENT: METADATA */}
+      {activeTab === 'metadata' && librarySettings && onUpdateLibrarySettings && (
+        <div className="space-y-4 text-xs">
+          <div className="p-3.5 rounded-xl bg-white/5 border border-white/5 space-y-3">
+            <div className="flex items-center justify-between">
+              <div>
+                <div className="font-semibold text-white">Metadata Provider</div>
+                <div className="text-gray-400 text-[11px]">
+                  Optional enrichment for synopses, genres, cast, and poster artwork
+                </div>
+              </div>
+              <select
+                value={librarySettings.metadataProvider}
+                onChange={(e) =>
+                  onUpdateLibrarySettings({
+                    metadataProvider: e.target.value as 'none' | 'tmdb'
+                  })
+                }
+                className="bg-black/60 border border-white/10 rounded-lg px-3 py-1.5 text-cyan-300"
+              >
+                <option value="none">Local Only (Offline)</option>
+                <option value="tmdb">TMDB (Optional)</option>
+              </select>
+            </div>
+
+            <div className="space-y-1.5 pt-2 border-t border-white/5">
+              <label htmlFor="tmdb-key" className="font-semibold text-white block">
+                TMDB API Key (Stored locally)
+              </label>
+              <div className="flex items-center gap-2">
+                <input
+                  id="tmdb-key"
+                  type={showApiKey ? 'text' : 'password'}
+                  value={librarySettings.tmdbApiKey}
+                  onChange={(e) => onUpdateLibrarySettings({ tmdbApiKey: e.target.value })}
+                  placeholder="Optional TMDB v3 API key..."
+                  className="flex-1 bg-black/60 border border-white/10 rounded-lg px-3 py-2 text-white font-mono-time focus:outline-none focus:border-cyan-500"
+                />
+                <button
+                  type="button"
+                  aria-label={showApiKey ? 'Hide API key' : 'Show API key'}
+                  onClick={() => setShowApiKey((s) => !s)}
+                  className="p-2 rounded-lg bg-white/10 hover:bg-white/15 text-gray-300"
+                >
+                  {showApiKey ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
+              <p className="text-[10px] text-gray-500">
+                Only movie titles and release years are sent when you manually run a lookup. Video files are never uploaded. This product uses the TMDB API but is not endorsed or certified by TMDB.
+              </p>
+            </div>
+          </div>
+
+          <div className="p-3.5 rounded-xl bg-white/5 border border-white/5 flex items-center justify-between gap-2">
+            <div>
+              <div className="font-semibold text-white">Default Artwork Preference</div>
+              <div className="text-gray-400 text-[11px]">
+                Choose between local extracted video frames or external TMDB posters
+              </div>
+            </div>
+            <select
+              value={librarySettings.defaultArtworkPreference}
+              onChange={(e) =>
+                onUpdateLibrarySettings({
+                  defaultArtworkPreference: e.target.value as ArtworkPreference
+                })
+              }
+              className="bg-black/60 border border-white/10 rounded-lg px-3 py-1.5 text-cyan-300"
+            >
+              <option value="generated">Local Frame</option>
+              <option value="external">External Poster</option>
+            </select>
+          </div>
         </div>
       )}
 
@@ -550,6 +898,104 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               Active
             </span>
           </div>
+
+          {/* Library Appearance defaults */}
+          {librarySettings && onUpdateLibrarySettings && (
+            <div className="grid grid-cols-2 gap-2.5 pt-1">
+              <div className="p-3 rounded-xl bg-white/5 border border-white/5 space-y-1.5">
+                <label htmlFor="pref-grid-size" className="font-semibold text-white block">
+                  Grid Card Size
+                </label>
+                <select
+                  id="pref-grid-size"
+                  value={librarySettings.gridSize}
+                  onChange={(e) =>
+                    onUpdateLibrarySettings({ gridSize: e.target.value as LibraryGridSize })
+                  }
+                  className="w-full bg-black/60 border border-white/10 rounded-lg px-2.5 py-1.5 text-cyan-300"
+                >
+                  <option value="small">Small (Compact)</option>
+                  <option value="medium">Medium</option>
+                  <option value="large">Large (Cinematic)</option>
+                </select>
+              </div>
+
+              <div className="p-3 rounded-xl bg-white/5 border border-white/5 space-y-1.5">
+                <label htmlFor="pref-aspect" className="font-semibold text-white block">
+                  Poster Aspect Ratio
+                </label>
+                <select
+                  id="pref-aspect"
+                  value={librarySettings.posterAspectRatio}
+                  onChange={(e) =>
+                    onUpdateLibrarySettings({
+                      posterAspectRatio: e.target.value as PosterAspectRatio
+                    })
+                  }
+                  className="w-full bg-black/60 border border-white/10 rounded-lg px-2.5 py-1.5 text-cyan-300"
+                >
+                  <option value="landscape">Landscape (16:9)</option>
+                  <option value="poster">Poster (2:3)</option>
+                </select>
+              </div>
+
+              <div className="p-3 rounded-xl bg-white/5 border border-white/5 space-y-1.5">
+                <label htmlFor="pref-view" className="font-semibold text-white block">
+                  Default View Mode
+                </label>
+                <select
+                  id="pref-view"
+                  value={librarySettings.defaultViewMode}
+                  onChange={(e) =>
+                    onUpdateLibrarySettings({
+                      defaultViewMode: e.target.value as LibraryViewMode
+                    })
+                  }
+                  className="w-full bg-black/60 border border-white/10 rounded-lg px-2.5 py-1.5 text-cyan-300"
+                >
+                  <option value="grid">Grid View</option>
+                  <option value="list">List View</option>
+                </select>
+              </div>
+
+              <div className="p-3 rounded-xl bg-white/5 border border-white/5 space-y-1.5">
+                <label htmlFor="pref-sort" className="font-semibold text-white block">
+                  Default Sort Order
+                </label>
+                <div className="flex gap-1.5">
+                  <select
+                    id="pref-sort"
+                    value={librarySettings.defaultSortField}
+                    onChange={(e) =>
+                      onUpdateLibrarySettings({
+                        defaultSortField: e.target.value as LibrarySortField
+                      })
+                    }
+                    className="flex-1 min-w-0 bg-black/60 border border-white/10 rounded-lg px-2 py-1.5 text-cyan-300"
+                  >
+                    <option value="dateAdded">Added</option>
+                    <option value="lastPlayed">Played</option>
+                    <option value="title">Title</option>
+                    <option value="duration">Duration</option>
+                    <option value="year">Year</option>
+                  </select>
+                  <select
+                    aria-label="Default sort direction"
+                    value={librarySettings.defaultSortDirection}
+                    onChange={(e) =>
+                      onUpdateLibrarySettings({
+                        defaultSortDirection: e.target.value as SortDirection
+                      })
+                    }
+                    className="bg-black/60 border border-white/10 rounded-lg px-2 py-1.5 text-cyan-300"
+                  >
+                    <option value="desc">Desc</option>
+                    <option value="asc">Asc</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+          )}
         </div>
       )}
 

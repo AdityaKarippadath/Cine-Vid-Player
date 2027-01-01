@@ -1,4 +1,14 @@
-const isDev = process.env.NODE_ENV !== 'production';
+import { app } from 'electron';
+
+function isDebugEnabled(): boolean {
+  try {
+    return typeof app !== 'undefined' && app !== null
+      ? !app.isPackaged
+      : process.env.NODE_ENV !== 'production';
+  } catch {
+    return process.env.NODE_ENV !== 'production';
+  }
+}
 
 export const logger = {
   info: (message: string, ...args: unknown[]) => {
@@ -12,7 +22,7 @@ export const logger = {
     console.error(`[CINE-MAIN:ERROR] ${new Date().toISOString()} - ${message}: ${errorMsg}`);
   },
   debug: (message: string, ...args: unknown[]) => {
-    if (isDev) {
+    if (isDebugEnabled()) {
       console.debug(`[CINE-MAIN:DEBUG] ${new Date().toISOString()} - ${message}`, ...args);
     }
   }

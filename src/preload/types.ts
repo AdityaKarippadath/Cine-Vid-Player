@@ -1,12 +1,18 @@
 import {
   AppInfo,
   DirectoryScanResult,
+  LibraryDatabaseSnapshot,
   LibraryFolder,
+  LibraryPlaylistRecord,
+  LibraryScanProgress,
+  LibraryVideoRecord,
   MediaFileInfo,
   MenuAction,
   NativeNotificationOptions,
   OpenFileDialogResult,
   OpenFolderDialogResult,
+  PlaybackHistoryRecord,
+  PlaylistVideoJoinRecord,
   UpdateStatus,
   WatchHistoryItem,
   WindowState
@@ -34,6 +40,7 @@ export interface ElectronAPI {
   getFileInfo: (filePath: string) => Promise<MediaFileInfo | null>;
   getMediaUrl: (filePath: string) => Promise<string>;
   readSubtitleFile: (filePath: string) => Promise<string>;
+  revealInFolder: (filePath: string) => Promise<boolean>;
 
   // Notifications & UI Prompts
   showMessage: (options: {
@@ -59,6 +66,35 @@ export interface ElectronAPI {
   getLibraryFolders: () => Promise<LibraryFolder[]>;
   addLibraryFolder: (folderPath: string, name?: string) => Promise<LibraryFolder>;
   removeLibraryFolder: (folderId: string) => Promise<void>;
+
+  // Smart Media Library Database & Scanner
+  getLibrarySnapshot: () => Promise<LibraryDatabaseSnapshot>;
+  upsertLibraryVideos: (videos: LibraryVideoRecord[]) => Promise<LibraryVideoRecord[]>;
+  updateLibraryVideo: (videoId: string, updates: Partial<LibraryVideoRecord>) => Promise<LibraryVideoRecord | null>;
+  deleteLibraryVideo: (videoId: string) => Promise<boolean>;
+  saveLibraryPlayback: (record: PlaybackHistoryRecord) => Promise<PlaybackHistoryRecord | null>;
+  deleteLibraryPlayback: (videoId: string) => Promise<boolean>;
+  clearLibraryPlayback: () => Promise<boolean>;
+  addLibraryFolderAndScan: (folderPath: string, name?: string) => Promise<LibraryFolder>;
+  removeLibraryFolderAndUnwatch: (folderId: string) => Promise<boolean>;
+  scanLibraryFolderById: (folderId: string) => Promise<LibraryScanProgress | null>;
+  scanAllLibraryFolders: () => Promise<boolean>;
+  cancelLibraryScan: () => Promise<boolean>;
+  saveLibraryThumbnail: (videoId: string, dataUrl: string) => Promise<string | null>;
+  deleteLibraryThumbnail: (videoId: string) => Promise<boolean>;
+  createLibraryPlaylist: (
+    playlist: Omit<LibraryPlaylistRecord, 'id' | 'dateCreated' | 'dateUpdated'>
+  ) => Promise<LibraryPlaylistRecord>;
+  updateLibraryPlaylist: (
+    playlistId: string,
+    updates: Partial<Pick<LibraryPlaylistRecord, 'name' | 'description' | 'rulesJson'>>
+  ) => Promise<LibraryPlaylistRecord | null>;
+  deleteLibraryPlaylist: (playlistId: string) => Promise<boolean>;
+  addVideosToLibraryPlaylist: (playlistId: string, videoIds: string[]) => Promise<PlaylistVideoJoinRecord[]>;
+  removeVideoFromLibraryPlaylist: (playlistId: string, videoId: string) => Promise<boolean>;
+  reorderLibraryPlaylist: (playlistId: string, orderedVideoIds: string[]) => Promise<boolean>;
+  onLibraryScanProgress: (callback: (progress: LibraryScanProgress) => void) => () => void;
+  onLibraryUpdated: (callback: () => void) => () => void;
 
   // Auto Updater
   checkForUpdates: () => Promise<UpdateStatus>;

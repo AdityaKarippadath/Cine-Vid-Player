@@ -1,16 +1,13 @@
 import { contextBridge, ipcRenderer, IpcRendererEvent } from 'electron';
 import { IPC_CHANNELS } from '../shared/constants';
 import {
-  AppInfo,
-  DirectoryScanResult,
-  LibraryFolder,
-  MediaFileInfo,
+  LibraryPlaylistRecord,
+  LibraryScanProgress,
+  LibraryVideoRecord,
   MenuAction,
   NativeNotificationOptions,
-  OpenFileDialogResult,
-  OpenFolderDialogResult,
+  PlaybackHistoryRecord,
   UpdateStatus,
-  WatchHistoryItem,
   WindowState
 } from '../shared/types';
 import { ElectronAPI } from './types';
@@ -44,6 +41,7 @@ const api: ElectronAPI = {
   getFileInfo: (filePath: string) => ipcRenderer.invoke(IPC_CHANNELS.FS_GET_FILE_INFO, filePath),
   getMediaUrl: (filePath: string) => ipcRenderer.invoke(IPC_CHANNELS.FS_GET_MEDIA_URL, filePath),
   readSubtitleFile: (filePath: string) => ipcRenderer.invoke(IPC_CHANNELS.FS_READ_SUBTITLE_FILE, filePath),
+  revealInFolder: (filePath: string) => ipcRenderer.invoke(IPC_CHANNELS.FS_REVEAL_IN_FOLDER, filePath),
 
   // Notifications & UI Prompts
   showMessage: (options) => ipcRenderer.invoke(IPC_CHANNELS.DIALOG_SHOW_MESSAGE, options),
@@ -70,6 +68,63 @@ const api: ElectronAPI = {
     ipcRenderer.invoke(IPC_CHANNELS.STORE_ADD_LIBRARY_FOLDER, folderPath, name),
   removeLibraryFolder: (folderId: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.STORE_REMOVE_LIBRARY_FOLDER, folderId),
+
+  // Smart Media Library Database & Scanner
+  getLibrarySnapshot: () => ipcRenderer.invoke(IPC_CHANNELS.LIB_GET_SNAPSHOT),
+  upsertLibraryVideos: (videos: LibraryVideoRecord[]) =>
+    ipcRenderer.invoke(IPC_CHANNELS.LIB_UPSERT_VIDEOS, videos),
+  updateLibraryVideo: (videoId: string, updates: Partial<LibraryVideoRecord>) =>
+    ipcRenderer.invoke(IPC_CHANNELS.LIB_UPDATE_VIDEO, videoId, updates),
+  deleteLibraryVideo: (videoId: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.LIB_DELETE_VIDEO, videoId),
+  saveLibraryPlayback: (record: PlaybackHistoryRecord) =>
+    ipcRenderer.invoke(IPC_CHANNELS.LIB_SAVE_PLAYBACK, record),
+  deleteLibraryPlayback: (videoId: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.LIB_DELETE_PLAYBACK, videoId),
+  clearLibraryPlayback: () => ipcRenderer.invoke(IPC_CHANNELS.LIB_CLEAR_PLAYBACK),
+  addLibraryFolderAndScan: (folderPath: string, name?: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.LIB_ADD_FOLDER, folderPath, name),
+  removeLibraryFolderAndUnwatch: (folderId: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.LIB_REMOVE_FOLDER, folderId),
+  scanLibraryFolderById: (folderId: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.LIB_SCAN_FOLDER, folderId),
+  scanAllLibraryFolders: () => ipcRenderer.invoke(IPC_CHANNELS.LIB_SCAN_ALL),
+  cancelLibraryScan: () => ipcRenderer.invoke(IPC_CHANNELS.LIB_CANCEL_SCAN),
+  saveLibraryThumbnail: (videoId: string, dataUrl: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.LIB_SAVE_THUMBNAIL, videoId, dataUrl),
+  deleteLibraryThumbnail: (videoId: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.LIB_DELETE_THUMBNAIL, videoId),
+  createLibraryPlaylist: (
+    playlist: Omit<LibraryPlaylistRecord, 'id' | 'dateCreated' | 'dateUpdated'>
+  ) => ipcRenderer.invoke(IPC_CHANNELS.LIB_CREATE_PLAYLIST, playlist),
+  updateLibraryPlaylist: (
+    playlistId: string,
+    updates: Partial<Pick<LibraryPlaylistRecord, 'name' | 'description' | 'rulesJson'>>
+  ) => ipcRenderer.invoke(IPC_CHANNELS.LIB_UPDATE_PLAYLIST, playlistId, updates),
+  deleteLibraryPlaylist: (playlistId: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.LIB_DELETE_PLAYLIST, playlistId),
+  addVideosToLibraryPlaylist: (playlistId: string, videoIds: string[]) =>
+    ipcRenderer.invoke(IPC_CHANNELS.LIB_ADD_TO_PLAYLIST, playlistId, videoIds),
+  removeVideoFromLibraryPlaylist: (playlistId: string, videoId: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.LIB_REMOVE_FROM_PLAYLIST, playlistId, videoId),
+  reorderLibraryPlaylist: (playlistId: string, orderedVideoIds: string[]) =>
+    ipcRenderer.invoke(IPC_CHANNELS.LIB_REORDER_PLAYLIST, playlistId, orderedVideoIds),
+
+  onLibraryScanProgress: (callback: (progress: LibraryScanProgress) => void) => {
+    const handler = (_event: IpcRendererEvent, progress: LibraryScanProgress) => callback(progress);
+    ipcRenderer.on(IPC_CHANNELS.LIB_SCAN_PROGRESS, handler);
+    return () => {
+      ipcRenderer.removeListener(IPC_CHANNELS.LIB_SCAN_PROGRESS, handler);
+    };
+  },
+
+  onLibraryUpdated: (callback: () => void) => {
+    const handler = () => callback();
+    ipcRenderer.on(IPC_CHANNELS.LIB_UPDATED, handler);
+    return () => {
+      ipcRenderer.removeListener(IPC_CHANNELS.LIB_UPDATED, handler);
+    };
+  },
 
   // Auto Updater
   checkForUpdates: () => ipcRenderer.invoke(IPC_CHANNELS.UPDATER_CHECK_FOR_UPDATES),

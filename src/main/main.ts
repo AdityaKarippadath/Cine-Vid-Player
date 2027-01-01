@@ -6,6 +6,8 @@ import { registerMediaPrivilegedScheme, setupMediaProtocolHandler } from './file
 import { registerAllIpcHandlers } from './ipc';
 import { setupAppMenu } from './menus/appMenu';
 import { destroySystemTray, setupSystemTray } from './menus/trayMenu';
+import { libraryDatabase } from './services/libraryDatabase';
+import { libraryScanner } from './services/libraryScanner';
 import { logger } from './services/logger';
 import { powerService } from './services/powerService';
 import { createMainWindow, getMainWindow } from './windows/mainWindow';
@@ -65,6 +67,9 @@ if (!gotSingleInstanceLock) {
     // Register all IPC listeners
     registerAllIpcHandlers();
 
+    // Start background watchers for registered media folders
+    libraryScanner.startWatchingAll();
+
     // Setup Native Menu and System Tray
     setupAppMenu();
     setupSystemTray();
@@ -72,21 +77,38 @@ if (!gotSingleInstanceLock) {
     // Create Main Window
     const mainWindow = createMainWindow();
 
-    // Register safe global media keys if available
-    try {
-      const sendAction = (action: MenuAction) => {
-        const win = getMainWindow();
-        if (win && !win.isDestroyed()) {
-          win.webContents.send(IPC_CHANNELS.MENU_ACTION, action);
-        }
-      };
+    // Register safe global media keys individually so unsupported desktop portals
+    // (e.g., Linux Wayland BindShortcuts error code 5) never block application startup.
+    const sendAction = (action: MenuAction) => {
+      const win = getMainWindow();
+      if (win && !win.isDestroyed()) {
+        win.webContents.send(IPC_CHANNELS.MENU_ACTION, action);
+      }
+    };
 
-      globalShortcut.register('MediaPlayPause', () => sendAction('play-pause'));
-      globalShortcut.register('MediaNextTrack', () => sendAction('next'));
-      globalShortcut.register('MediaPreviousTrack', () => sendAction('prev'));
-      globalShortcut.register('MediaStop', () => sendAction('stop'));
-    } catch {
-      // Non-critical if media keys are unavailable
+    const mediaKeys: Array<{ accelerator: string; action: MenuAction }> = [
+      { accelerator: 'MediaPlayPause', action: 'play-pause' },
+      { accelerator: 'MediaNextTrack', action: 'next' },
+      { accelerator: 'MediaPreviousTrack', action: 'prev' },
+      { accelerator: 'MediaStop', action: 'stop' }
+    ];
+
+    let failedShortcutCount = 0;
+    for (const { accelerator, action } of mediaKeys) {
+      try {
+        const registered = globalShortcut.register(accelerator, () => sendAction(action));
+        if (!registered) {
+          failedShortcutCount += 1;
+        }
+      } catch (err) {
+        failedShortcutCount += 1;
+        logger.warn(`Global shortcut unavailable (${accelerator}):`, err);
+      }
+    }
+    if (failedShortcutCount > 0) {
+      logger.warn(
+        `${failedShortcutCount}/${mediaKeys.length} global media shortcuts could not be bound on this desktop session; in-app shortcuts remain active.`
+      );
     }
 
     // If a file was opened during cold startup
@@ -122,7 +144,13 @@ if (!gotSingleInstanceLock) {
 
   app.on('before-quit', () => {
     (app as unknown as { isQuitting?: boolean }).isQuitting = true;
-    globalShortcut.unregisterAll();
+    try {
+      globalShortcut.unregisterAll();
+    } catch {
+      // Ignore shortcut teardown errors on unsupported portals
+    }
+    libraryScanner.cleanup();
+    libraryDatabase.flushSyncOnExit();
     powerService.cleanup();
     destroySystemTray();
     logger.info('Application quitting cleanly.');
