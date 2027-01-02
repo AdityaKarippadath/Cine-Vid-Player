@@ -4,6 +4,8 @@ import {
   LibraryPlaylistRecord,
   LibraryScanProgress,
   LibraryVideoRecord,
+  MediaPrepareRequest,
+  MediaProcessProgress,
   MenuAction,
   NativeNotificationOptions,
   PlaybackHistoryRecord,
@@ -123,6 +125,26 @@ const api: ElectronAPI = {
     ipcRenderer.on(IPC_CHANNELS.LIB_UPDATED, handler);
     return () => {
       ipcRenderer.removeListener(IPC_CHANNELS.LIB_UPDATED, handler);
+    };
+  },
+
+  // Media Probing, Remuxing & Transcoding (FFprobe / FFmpeg)
+  getFfmpegStatus: (forceRefresh?: boolean) =>
+    ipcRenderer.invoke(IPC_CHANNELS.MEDIA_GET_FFMPEG_STATUS, forceRefresh),
+  probeMediaFile: (filePath: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.MEDIA_PROBE_FILE, filePath),
+  prepareMediaPlayback: (req: MediaPrepareRequest) =>
+    ipcRenderer.invoke(IPC_CHANNELS.MEDIA_PREPARE_PLAYBACK, req),
+  cancelMediaProcess: (jobId?: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.MEDIA_CANCEL_PROCESS, jobId),
+  extractEmbeddedSubtitle: (filePath: string, streamIndex: number) =>
+    ipcRenderer.invoke(IPC_CHANNELS.MEDIA_EXTRACT_SUBTITLE, filePath, streamIndex),
+  clearMediaCache: () => ipcRenderer.invoke(IPC_CHANNELS.MEDIA_CLEAR_CACHE),
+  onMediaProcessProgress: (callback: (progress: MediaProcessProgress) => void) => {
+    const handler = (_event: IpcRendererEvent, progress: MediaProcessProgress) => callback(progress);
+    ipcRenderer.on(IPC_CHANNELS.MEDIA_PROCESS_PROGRESS, handler);
+    return () => {
+      ipcRenderer.removeListener(IPC_CHANNELS.MEDIA_PROCESS_PROGRESS, handler);
     };
   },
 

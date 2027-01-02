@@ -32,11 +32,18 @@ import {
   LibrarySettings,
   LibrarySortField,
   LibraryViewMode,
+  PlaybackCompatibilityMode,
   PosterAspectRatio,
   SortDirection,
   UpdateStatus
 } from '../../shared/types';
-import { isElectron, setAlwaysOnTop, getAlwaysOnTop, openNativeFolder } from '../../services/electronService';
+import {
+  clearMediaCache,
+  getAlwaysOnTop,
+  isElectron,
+  openNativeFolder,
+  setAlwaysOnTop
+} from '../../services/electronService';
 
 interface SettingsModalProps {
   isOpen: boolean;
@@ -432,6 +439,49 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <option value="21:9">21:9 CinemaScope</option>
               <option value="fill">Fill (Stretch)</option>
             </select>
+          </div>
+
+          {/* MKV & Codec Compatibility Mode */}
+          <div className="p-3.5 rounded-xl bg-white/5 border border-white/5 space-y-2.5">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <div className="font-semibold text-white">MKV & Codec Compatibility Mode</div>
+                <div className="text-gray-400 text-[11px]">
+                  Auto plays MP4/WebM directly, losslessly remuxes MKV, and transcodes only when needed
+                </div>
+              </div>
+              <select
+                value={playerSettings.playbackCompatibilityMode || 'auto'}
+                onChange={(e) =>
+                  onUpdatePlayerSettings({
+                    playbackCompatibilityMode: e.target.value as PlaybackCompatibilityMode
+                  })
+                }
+                className="bg-black/60 border border-white/10 text-cyan-300 rounded-lg px-3 py-1.5 focus:outline-none focus:border-cyan-500 text-xs shrink-0"
+              >
+                <option value="auto">Auto</option>
+                <option value="direct">Direct</option>
+                <option value="remux">Remux</option>
+                <option value="transcode">Transcode</option>
+              </select>
+            </div>
+            {isElectron() && (
+              <div className="flex items-center justify-between pt-2 border-t border-white/5">
+                <div className="text-[11px] text-gray-400">
+                  Temporary remuxed/transcoded files are cached inside app data (2 GB cap).
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void clearMediaCache();
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/15 text-gray-200 text-[11px] font-medium flex items-center gap-1 cursor-pointer shrink-0"
+                >
+                  <Trash2 className="w-3 h-3" />
+                  <span>Clear Cache</span>
+                </button>
+              </div>
+            )}
           </div>
 
           {/* Resume confirmation & completion rules */}

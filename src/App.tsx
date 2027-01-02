@@ -61,7 +61,8 @@ const DEFAULT_PLAYER_SETTINGS: PlayerSettings = {
   doubleClickAction: 'fullscreen',
   showRemainingTime: false,
   compactControls: false,
-  hardwareAcceleration: true
+  hardwareAcceleration: true,
+  playbackCompatibilityMode: 'auto'
 };
 
 const DEFAULT_SUBTITLE_SETTINGS: SubtitleSettings = {
@@ -500,6 +501,41 @@ export default function App() {
     [currentVideo, showToast]
   );
 
+  const handleSetEmbeddedSubtitleTracks = useCallback(
+    (videoId: string, embeddedTracks: SubtitleTrack[]) => {
+      setCurrentVideo((prev) => {
+        if (!prev || prev.id !== videoId) return prev;
+        const externalTracks = prev.subtitleTracks.filter((t) => !t.isEmbedded);
+        const merged = [...embeddedTracks, ...externalTracks];
+        const hasSelected = merged.some((t) => t.id === prev.selectedSubtitleTrackId);
+        const nextSelected = hasSelected
+          ? prev.selectedSubtitleTrackId
+          : embeddedTracks[0]?.id || prev.selectedSubtitleTrackId || null;
+        return {
+          ...prev,
+          subtitleTracks: merged,
+          selectedSubtitleTrackId: nextSelected
+        };
+      });
+      setPlaylist((prev) =>
+        prev.map((item) => {
+          if (item.id !== videoId) return item;
+          const externalTracks = item.subtitleTracks.filter((t) => !t.isEmbedded);
+          const merged = [...embeddedTracks, ...externalTracks];
+          const hasSelected = merged.some((t) => t.id === item.selectedSubtitleTrackId);
+          return {
+            ...item,
+            subtitleTracks: merged,
+            selectedSubtitleTrackId: hasSelected
+              ? item.selectedSubtitleTrackId
+              : embeddedTracks[0]?.id || item.selectedSubtitleTrackId || null
+          };
+        })
+      );
+    },
+    []
+  );
+
   const handleAddNativePlaylistItems = useCallback(
     async (items: PlaylistItem[]) => {
       if (!items || items.length === 0) return;
@@ -734,6 +770,7 @@ export default function App() {
           onAddSampleVideos={handleAddSampleVideos}
           onSelectSubtitleTrack={handleSelectSubtitleTrack}
           onAddCustomSubtitleTrack={handleAddCustomSubtitleTrack}
+          onSetEmbeddedSubtitleTracks={handleSetEmbeddedSubtitleTracks}
           onUpdateSubtitleSettings={(newSubSettings) =>
             setSubtitleSettings((prev) => ({ ...prev, ...newSubSettings }))
           }

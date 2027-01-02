@@ -13,6 +13,8 @@ import {
 } from 'lucide-react';
 import { PlaylistItem } from '../../types';
 import { MkvDiagnosticReport } from '../../utils/mkvInspector';
+import { MediaProbeResult } from '../../shared/types';
+import { formatAudioCodecLabel, formatVideoCodecLabel } from '../../utils/playbackStrategy';
 
 interface AudioVisualizerOverlayProps {
   currentVideo: PlaylistItem | null;
@@ -21,8 +23,11 @@ interface AudioVisualizerOverlayProps {
   videoWidth: number;
   videoHeight: number;
   diagnosticReport: MkvDiagnosticReport | null;
+  probeResult?: MediaProbeResult | null;
+  suppressOverlay?: boolean;
   onOpenDiagnostics: () => void;
   onTriggerFastRemux?: () => void;
+  onTriggerTranscode?: () => void;
   isRemuxing?: boolean;
 }
 
@@ -33,19 +38,25 @@ export const AudioVisualizerOverlay: React.FC<AudioVisualizerOverlayProps> = ({
   videoWidth,
   videoHeight,
   diagnosticReport,
+  probeResult,
+  suppressOverlay = false,
   onOpenDiagnostics,
   onTriggerFastRemux,
+  onTriggerTranscode,
   isRemuxing = false
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const animationFrameRef = useRef<number | null>(null);
   const [visualizerMode, setVisualizerMode] = useState<'bars' | 'wave' | 'pulse'>('bars');
 
-  // Should we show the visualizer overlay?
-  // Show if explicitly marked as audio-only OR if playing and video width/height is 0 in an MKV file
-  const isVideoInvisible = (videoWidth === 0 || videoHeight === 0);
-  const isMkv = diagnosticReport?.isMkv || currentVideo?.metadata?.filename.toLowerCase().endsWith('.mkv');
-  const shouldDisplay = isAudioOnly || (isMkv && isVideoInvisible);
+  // Show only when genuinely audio-only OR un-repaired MKV has audio without video
+  const hasNoVideoTrack = Boolean(probeResult?.success && probeResult.videoTracks.length === 0 && probeResult.audioTracks.length > 0);
+  const isVideoInvisible = videoWidth === 0 || videoHeight === 0;
+  const isMkv =
+    probeResult?.container === 'mkv' ||
+    diagnosticReport?.isMkv ||
+    Boolean(currentVideo?.metadata?.filename?.toLowerCase().endsWith('.mkv'));
+  const shouldDisplay = !suppressOverlay && (hasNoVideoTrack || isAudioOnly || (isMkv && isVideoInvisible));
 
   useEffect(() => {
     if (!shouldDisplay || !canvasRef.current) return;
@@ -148,8 +159,15 @@ export const AudioVisualizerOverlay: React.FC<AudioVisualizerOverlayProps> = ({
     return null;
   }
 
-  const audioCodec = diagnosticReport?.primaryAudioCodec || 'AAC Stereo Stream';
-  const videoCodec = diagnosticReport?.primaryVideoCodec || (diagnosticReport?.isHevc ? 'H.265 / HEVC' : 'H.264 / AVC');
+  const probedAudio = probeResult?.audioTracks[0];
+  const probedVideo = probeResult?.videoTracks[0];
+  const audioCodec = probedAudio
+    ? formatAudioCodecLabel(probedAudio.audioCodecFamily, probedAudio.codecName)
+    : diagnosticReport?.primaryAudioCodec || 'Audio Stream';
+  const videoCodec = probedVideo
+    ? formatVideoCodecLabel(probedVideo.videoCodecFamily, probedVideo.codecName)
+    : diagnosticReport?.primaryVideoCodec || (diagnosticReport?.isHevc ? 'H.265 / HEVC' : 'Unknown Video');
+  const subtitleCount = probeResult?.subtitleTracks.length ?? diagnosticReport?.subtitleTracks.length ?? 0;
 
   return (
     <div className="absolute inset-0 z-25 flex flex-col items-center justify-between p-6 pointer-events-none bg-gradient-to-b from-black/80 via-[#07090e]/95 to-black/90 select-none">
@@ -163,28 +181,42 @@ export const AudioVisualizerOverlay: React.FC<AudioVisualizerOverlayProps> = ({
             <div>
               <div className="flex items-center gap-2">
                 <span className="text-xs font-bold text-white tracking-wide">
-                  MKV Audio Stream Active
+                  {hasNoVideoTrack ? 'Audio-Only Media Track' : 'Audio Stream Active'}
                 </span>
-                <span className="px-1.5 py-0.2 rounded text-[10px] font-mono-time font-bold bg-amber-500/20 text-amber-300 border border-amber-500/30">
-                  Video Not Decoded
-                </span>
+                {!hasNoVideoTrack && (
+                  <span className="px-1.5 py-0.2 rounded text-[10px] font-mono-time font-bold bg-amber-500/20 text-amber-300 border border-amber-500/30">
+                    Video Not Decoded
+                  </span>
+                )}
               </div>
               <p className="text-[11px] text-gray-300 mt-0.5 line-clamp-1">
-                Audio is playing smoothly, but the video stream ({videoCodec}) is not appearing in this browser.
+                {hasNoVideoTrack
+                  ? `Playing ${audioCodec} track with audio visualizer.`
+                  : `Audio is active, but the video stream (${videoCodec}) is not decoded directly.`}
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2 w-full sm:w-auto shrink-0">
-            {onTriggerFastRemux && diagnosticReport?.remuxableToMp4 && (
+            {!hasNoVideoTrack && onTriggerFastRemux && (
               <button
                 type="button"
                 onClick={onTriggerFastRemux}
                 disabled={isRemuxing}
-                className="flex-1 sm:flex-initial px-3 py-1.5 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-500 hover:from-cyan-400 hover:to-blue-400 text-black font-bold text-xs tracking-wide transition-all shadow-md shadow-cyan-500/25 flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                className="flex-1 sm:flex-initial px-3 py-1.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-black font-bold text-xs tracking-wide transition-all flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
               >
                 <Zap className="w-3.5 h-3.5 fill-black" />
-                <span>{isRemuxing ? 'Remuxing...' : 'Fix Video (Remux)'}</span>
+                <span>{isRemuxing ? 'Working...' : 'Remux'}</span>
+              </button>
+            )}
+            {!hasNoVideoTrack && onTriggerTranscode && (
+              <button
+                type="button"
+                onClick={onTriggerTranscode}
+                disabled={isRemuxing}
+                className="flex-1 sm:flex-initial px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/15 text-white font-semibold text-xs transition-colors flex items-center justify-center gap-1.5 cursor-pointer border border-white/10 disabled:opacity-50"
+              >
+                <span>Transcode</span>
               </button>
             )}
 
@@ -230,9 +262,9 @@ export const AudioVisualizerOverlay: React.FC<AudioVisualizerOverlayProps> = ({
           <span className="px-2.5 py-0.5 rounded-full bg-purple-500/15 text-purple-300 border border-purple-500/30">
             MKV Matroska Container
           </span>
-          {diagnosticReport?.subtitleTracks && diagnosticReport.subtitleTracks.length > 0 && (
+          {subtitleCount > 0 && (
             <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
-              {diagnosticReport.subtitleTracks.length} Subtitle Tracks
+              {subtitleCount} Subtitle Track{subtitleCount > 1 ? 's' : ''}
             </span>
           )}
         </div>

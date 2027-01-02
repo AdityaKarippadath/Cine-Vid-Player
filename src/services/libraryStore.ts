@@ -84,10 +84,15 @@ export function libraryVideoToPlaylistItem(
   const sampleMatch = existingSamples?.find((s) => s.id === video.id || s.url === video.mediaUrl);
   const originalFile = existingOriginalFiles?.get(video.id);
 
+  const isLocalPath =
+    Boolean(video.filePath) &&
+    !/^(https?:|blob:|data:|media:)/i.test(video.filePath);
+
   return {
     id: video.id,
     title: video.title,
     url: video.mediaUrl,
+    filePath: isLocalPath ? video.filePath : undefined,
     originalFile,
     duration: video.duration || sampleMatch?.duration,
     dateAdded: video.dateAdded,

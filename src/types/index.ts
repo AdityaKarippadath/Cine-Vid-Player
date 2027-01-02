@@ -1,3 +1,5 @@
+import type { PlaybackCompatibilityMode } from '../shared/types';
+
 export interface SubtitleCue {
   id: string | number;
   startTime: number; // in seconds
@@ -10,6 +12,10 @@ export interface SubtitleTrack {
   label: string;
   language: string;
   isCustom?: boolean;
+  isEmbedded?: boolean;
+  streamIndex?: number;
+  codecName?: string;
+  isForced?: boolean;
   cues: SubtitleCue[];
   vttBlobUrl?: string;
   srcLang?: string;
@@ -55,6 +61,7 @@ export interface PlaylistItem {
   id: string;
   title: string;
   url: string;
+  filePath?: string; // Native local filesystem path (Electron desktop)
   originalFile?: File;
   metadata?: VideoMetadata;
   duration?: number;
@@ -85,6 +92,7 @@ export interface PlayerSettings {
   showRemainingTime: boolean;
   compactControls: boolean;
   hardwareAcceleration: boolean;
+  playbackCompatibilityMode?: PlaybackCompatibilityMode;
 }
 
 export interface EqualizerBand {

@@ -1,4 +1,14 @@
-import { LibraryFolder, MediaFileInfo, MenuAction, WatchHistoryItem, WindowState } from '../shared/types';
+import {
+  ExtractedSubtitleResult,
+  FfmpegStatus,
+  LibraryFolder,
+  MediaFileInfo,
+  MediaPrepareRequest,
+  MediaProbeResult,
+  MediaProcessProgress,
+  MediaProcessResult,
+  WatchHistoryItem
+} from '../shared/types';
 import { PlaylistItem } from '../types';
 import { cleanTitleFromFilename, generateId } from '../utils/fileHelpers';
 
@@ -17,6 +27,7 @@ export function mediaFileInfoToPlaylistItem(fileInfo: MediaFileInfo): PlaylistIt
     id: `native_${generateId()}`,
     title: cleanTitleFromFilename(fileInfo.name),
     url,
+    filePath: fileInfo.path,
     dateAdded: fileInfo.modifiedDate || Date.now(),
     duration: fileInfo.duration,
     metadata: {
@@ -245,4 +256,45 @@ export async function sendNativeNotification(title: string, body: string): Promi
     return window.electronAPI.showNotification({ title, body });
   }
   return false;
+}
+
+// Media Probing, Remuxing & Transcoding (FFprobe / FFmpeg)
+export async function getFfmpegStatus(forceRefresh = false): Promise<FfmpegStatus | null> {
+  if (!window.electronAPI?.getFfmpegStatus) return null;
+  return window.electronAPI.getFfmpegStatus(forceRefresh);
+}
+
+export async function probeMediaFile(filePath: string): Promise<MediaProbeResult | null> {
+  if (!window.electronAPI?.probeMediaFile) return null;
+  return window.electronAPI.probeMediaFile(filePath);
+}
+
+export async function prepareMediaPlayback(req: MediaPrepareRequest): Promise<MediaProcessResult | null> {
+  if (!window.electronAPI?.prepareMediaPlayback) return null;
+  return window.electronAPI.prepareMediaPlayback(req);
+}
+
+export async function cancelMediaProcess(jobId?: string): Promise<boolean> {
+  if (!window.electronAPI?.cancelMediaProcess) return false;
+  return window.electronAPI.cancelMediaProcess(jobId);
+}
+
+export async function extractEmbeddedSubtitle(
+  filePath: string,
+  streamIndex: number
+): Promise<ExtractedSubtitleResult | null> {
+  if (!window.electronAPI?.extractEmbeddedSubtitle) return null;
+  return window.electronAPI.extractEmbeddedSubtitle(filePath, streamIndex);
+}
+
+export async function clearMediaCache(): Promise<{ clearedBytes: number; deletedFiles: number }> {
+  if (!window.electronAPI?.clearMediaCache) return { clearedBytes: 0, deletedFiles: 0 };
+  return window.electronAPI.clearMediaCache();
+}
+
+export function onMediaProcessProgress(
+  callback: (progress: MediaProcessProgress) => void
+): () => void {
+  if (!window.electronAPI?.onMediaProcessProgress) return () => {};
+  return window.electronAPI.onMediaProcessProgress(callback);
 }

@@ -91,6 +91,15 @@ export const IPC_CHANNELS = {
   LIB_SCAN_PROGRESS: 'library:scan-progress',
   LIB_UPDATED: 'library:updated',
 
+  // Media Probing, Remuxing & Transcoding (FFprobe / FFmpeg)
+  MEDIA_GET_FFMPEG_STATUS: 'media:get-ffmpeg-status',
+  MEDIA_PROBE_FILE: 'media:probe-file',
+  MEDIA_PREPARE_PLAYBACK: 'media:prepare-playback',
+  MEDIA_CANCEL_PROCESS: 'media:cancel-process',
+  MEDIA_EXTRACT_SUBTITLE: 'media:extract-subtitle',
+  MEDIA_CLEAR_CACHE: 'media:clear-cache',
+  MEDIA_PROCESS_PROGRESS: 'media:process-progress',
+
   // Events & Updater
   MENU_ACTION: 'app:menu-action',
   FILE_OPENED: 'app:file-opened',

@@ -1,9 +1,14 @@
-import React, { useRef, useState, useEffect, useCallback } from 'react';
+import React, { useRef, useState, useEffect, useCallback, useMemo } from 'react';
 import {
   AlertTriangle,
   FolderOpen,
   Sparkles,
-  Loader2
+  Loader2,
+  RefreshCw,
+  Zap,
+  Cpu,
+  Wrench,
+  XCircle
 } from 'lucide-react';
 import {
   PlaylistItem,
@@ -29,8 +34,33 @@ import { AudioVisualizerOverlay } from './AudioVisualizerOverlay';
 import { MkvDiagnosticsModal } from './MkvDiagnosticsModal';
 import { inspectMkvFile, MkvDiagnosticReport } from '../../utils/mkvInspector';
 import { remuxMkvToMp4 } from '../../utils/mkvRemuxer';
-import { LibrarySettings, PlaybackHistoryRecord } from '../../shared/types';
+import { parseVTT } from '../../utils/vttParser';
+import {
+  FfmpegStatus,
+  LibrarySettings,
+  MediaErrorCode,
+  MediaProbeResult,
+  PlaybackCompatibilityMode,
+  PlaybackHistoryRecord,
+  PlaybackPlan
+} from '../../shared/types';
 import { evaluatePlaybackCompletion } from '../../utils/smartPlaylists';
+import {
+  detectBrowserCodecCapabilities,
+  extractFilePathFromMediaUrl,
+  formatMediaErrorMessage,
+  selectPlaybackPlan,
+  shouldProbeBeforePlayback
+} from '../../utils/playbackStrategy';
+import {
+  cancelMediaProcess,
+  extractEmbeddedSubtitle,
+  getFfmpegStatus,
+  isElectron,
+  onMediaProcessProgress,
+  prepareMediaPlayback,
+  probeMediaFile
+} from '../../services/electronService';
 
 interface VideoPlayerProps {
   currentVideo: PlaylistItem | null;
@@ -49,6 +79,7 @@ interface VideoPlayerProps {
   onAddSampleVideos: () => void;
   onSelectSubtitleTrack: (trackId: string | null) => void;
   onAddCustomSubtitleTrack: (track: SubtitleTrack) => void;
+  onSetEmbeddedSubtitleTracks?: (videoId: string, tracks: SubtitleTrack[]) => void;
   onUpdateSubtitleSettings: (newSettings: Partial<SubtitleSettings>) => void;
   onUpdatePlayerSettings: (newSettings: Partial<PlayerSettings>) => void;
   onTogglePlaylist: () => void;
@@ -63,6 +94,11 @@ interface VideoPlayerProps {
   onSavePlaybackProgress?: (record: PlaybackHistoryRecord) => void;
   onReportVideoMetadata?: (videoId: string, meta: { duration: number; width: number; height: number }) => void;
   onRegisterSeek?: (seekFn: (time: number) => void) => void;
+}
+
+interface PipelineError {
+  errorCode: MediaErrorCode;
+  detail: string;
 }
 
 export const VideoPlayer: React.FC<VideoPlayerProps> = ({
@@ -82,6 +118,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   onAddSampleVideos,
   onSelectSubtitleTrack,
   onAddCustomSubtitleTrack,
+  onSetEmbeddedSubtitleTracks,
   onUpdateSubtitleSettings,
   onUpdatePlayerSettings,
   onTogglePlaylist,
@@ -105,6 +142,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const activeVideoRef = useRef<PlaylistItem | null>(currentVideo);
   const latestProgressRef = useRef<{ time: number; duration: number }>({ time: 0, duration: 0 });
   const reportedMetaVideoIdRef = useRef<string | null>(null);
+  const activeJobIdRef = useRef<string | null>(null);
+  const fallbackAttemptedRef = useRef<Set<string>>(new Set());
+  const pendingResumeTimeRef = useRef<{ time: number; shouldPlay: boolean } | null>(null);
 
   const [controlsVisible, setControlsVisible] = useState(true);
   const [contextMenuPos, setContextMenuPos] = useState<{ x: number; y: number } | null>(null);
@@ -114,10 +154,36 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   });
   const [screenshotData, setScreenshotData] = useState<ScreenshotNotificationData | null>(null);
   const [isFlashing, setIsFlashing] = useState(false);
+
+  // Media inspection & FFmpeg pipeline state
   const [diagnosticReport, setDiagnosticReport] = useState<MkvDiagnosticReport | null>(null);
+  const [ffmpegStatus, setFfmpegStatus] = useState<FfmpegStatus | null>(null);
+  const [probeResult, setProbeResult] = useState<MediaProbeResult | null>(null);
+  const [playbackPlan, setPlaybackPlan] = useState<PlaybackPlan | null>(null);
+  const [selectedAudioStreamIndex, setSelectedAudioStreamIndex] = useState<number | null>(null);
+  const [activeSrc, setActiveSrc] = useState<string | undefined>(currentVideo?.url);
+  const [isProbing, setIsProbing] = useState(false);
+  const [isProcessing, setIsProcessing] = useState(false);
+  const [processProgress, setProcessProgress] = useState<{
+    progress: number;
+    stage: string;
+    speed?: string;
+    fps?: number;
+  }>({ progress: 0, stage: '' });
+  const [pipelineError, setPipelineError] = useState<PipelineError | null>(null);
   const [isDiagnosticsOpen, setIsDiagnosticsOpen] = useState(false);
-  const [isRemuxing, setIsRemuxing] = useState(false);
-  const [remuxProgress, setRemuxProgress] = useState({ progress: 0, stage: '' });
+
+  const inElectron = isElectron();
+  const compatibilityMode: PlaybackCompatibilityMode = settings.playbackCompatibilityMode || 'auto';
+
+  const localFilePath = useMemo(() => {
+    if (!currentVideo) return null;
+    if (currentVideo.filePath) return currentVideo.filePath;
+    if (inElectron) {
+      return extractFilePathFromMediaUrl(currentVideo.url, window.electronAPI?.platform);
+    }
+    return null;
+  }, [currentVideo, inElectron]);
 
   const { isFullscreen, toggleFullscreen } = useFullscreen(containerRef);
 
@@ -138,6 +204,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     isAudioOnly,
     error,
     setError,
+    mediaErrorCode,
     activeCue,
     togglePlay,
     play,
@@ -154,82 +221,534 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     onShowToast
   });
 
-  // Automatically inspect MKV tracks whenever a video is loaded
+  // Subscribe to FFmpeg progress events from main process
+  useEffect(() => {
+    if (!inElectron) return;
+    return onMediaProcessProgress((evt) => {
+      if (activeJobIdRef.current && evt.jobId === activeJobIdRef.current) {
+        setProcessProgress({
+          progress: evt.percent,
+          stage: evt.stage,
+          speed: evt.speed,
+          fps: evt.fps
+        });
+      }
+    });
+  }, [inElectron]);
+
+  // Helper to cancel any active FFmpeg process safely
+  const handleCancelProcess = useCallback(() => {
+    const jobId = activeJobIdRef.current;
+    activeJobIdRef.current = null;
+    setIsProcessing(false);
+    setProcessProgress({ progress: 0, stage: '' });
+    if (inElectron) {
+      void cancelMediaProcess(jobId || undefined);
+    }
+  }, [inElectron]);
+
+  // Helper to extract embedded text subtitles once probed
+  const loadEmbeddedSubtitles = useCallback(
+    async (videoId: string, filePath: string, probe: MediaProbeResult) => {
+      if (!inElectron || !onSetEmbeddedSubtitleTracks) return;
+      const textTracks = probe.subtitleTracks.filter((t) => t.isTextSubtitle);
+      if (textTracks.length === 0) return;
+
+      const extracted: SubtitleTrack[] = [];
+      for (const st of textTracks) {
+        try {
+          const res = await extractEmbeddedSubtitle(filePath, st.index);
+          if (res?.success && res.vttContent) {
+            const cues = parseVTT(res.vttContent);
+            if (cues.length > 0) {
+              const lang = (st.language || 'und').toUpperCase();
+              const label =
+                st.title ||
+                `${lang} (${st.codecName.toUpperCase()}${st.isForced ? ' • Forced' : ''})`;
+              extracted.push({
+                id: `emb_${videoId}_${st.index}`,
+                label,
+                language: st.language || 'und',
+                srcLang: st.language || 'und',
+                isEmbedded: true,
+                streamIndex: st.index,
+                codecName: st.codecName,
+                isForced: st.isForced,
+                cues
+              });
+            }
+          }
+        } catch {
+          // Skip failed embedded subtitle track without breaking playback
+        }
+      }
+
+      if (extracted.length > 0 && activeVideoRef.current?.id === videoId) {
+        onSetEmbeddedSubtitleTracks(videoId, extracted);
+      }
+    },
+    [inElectron, onSetEmbeddedSubtitleTracks]
+  );
+
+  // Execute a prepared FFmpeg job (remux or transcode)
+  const executePlan = useCallback(
+    async (
+      videoItem: PlaylistItem,
+      filePath: string,
+      plan: PlaybackPlan,
+      probe: MediaProbeResult,
+      options?: { preservePosition?: number; shouldPlay?: boolean }
+    ) => {
+      if (plan.strategy === 'direct' || plan.strategy === 'audio-only') {
+        setPipelineError(null);
+        setError(null);
+        setActiveSrc(videoItem.url);
+        return;
+      }
+
+      if (plan.strategy === 'error') {
+        setPipelineError({
+          errorCode: plan.errorCode || 'process_failed',
+          detail: plan.reason
+        });
+        return;
+      }
+
+      if (!inElectron) {
+        setPipelineError({
+          errorCode: 'ffmpeg_missing',
+          detail: 'Open this file in the Cine Media Player desktop app with FFmpeg installed.'
+        });
+        return;
+      }
+
+      // Cancel any previous job
+      if (activeJobIdRef.current) {
+        void cancelMediaProcess(activeJobIdRef.current);
+      }
+
+      const jobId = `job_${videoItem.id}_${Date.now()}`;
+      activeJobIdRef.current = jobId;
+      setPipelineError(null);
+      setError(null);
+      setIsProcessing(true);
+      setProcessProgress({
+        progress: 2,
+        stage:
+          plan.strategy === 'remux'
+            ? 'Preparing lossless stream remux...'
+            : 'Preparing H.264 transcode...'
+      });
+
+      const result = await prepareMediaPlayback({
+        jobId,
+        filePath,
+        strategy: plan.strategy,
+        targetContainer: plan.targetContainer === 'webm' ? 'webm' : 'mp4',
+        audioStreamIndex: plan.selectedAudioStreamIndex ?? null,
+        copyVideo: plan.copyVideo,
+        copyAudio: plan.copyAudio,
+        preferHardwareAccel: settings.hardwareAcceleration !== false,
+        duration: probe.duration,
+        compatibilityMode
+      });
+
+      // Ignore stale jobs after switching videos or canceling
+      if (activeJobIdRef.current !== jobId) {
+        return;
+      }
+
+      activeJobIdRef.current = null;
+      setIsProcessing(false);
+
+      if (result?.canceled) {
+        return;
+      }
+
+      if (!result || !result.success || !result.mediaUrl) {
+        setPipelineError({
+          errorCode: result?.errorCode || 'process_failed',
+          detail: result?.error || 'Failed to prepare compatible video stream.'
+        });
+        return;
+      }
+
+      if (options?.preservePosition && options.preservePosition > 0) {
+        pendingResumeTimeRef.current = {
+          time: options.preservePosition,
+          shouldPlay: options.shouldPlay ?? true
+        };
+      }
+
+      setActiveSrc(result.mediaUrl);
+      if (result.cached) {
+        onShowToast(
+          plan.strategy === 'remux'
+            ? 'Playing cached lossless remux'
+            : 'Playing cached H.264 stream'
+        );
+      } else if (plan.strategy === 'remux') {
+        onShowToast(
+          result.audioMode === 'aac'
+            ? 'Lossless video remux ready (audio converted to AAC)'
+            : 'Lossless stream remux ready'
+        );
+      } else {
+        onShowToast(`Transcode ready (${result.encoderUsed || 'H.264'})`);
+      }
+
+      // Reload video element explicitly when switching to the prepared media:// stream
+      const videoEl = videoRef.current;
+      if (videoEl) {
+        videoEl.src = result.mediaUrl;
+        videoEl.load();
+        if (options?.shouldPlay ?? settings.autoPlay) {
+          videoEl.play().catch(() => {});
+        }
+      }
+    },
+    [compatibilityMode, inElectron, onShowToast, setError, settings.autoPlay, settings.hardwareAcceleration, videoRef]
+  );
+
+  // Restore playback position after swapping stream source (e.g., audio track switch)
+  useEffect(() => {
+    const videoEl = videoRef.current;
+    if (!videoEl) return;
+    const handleLoaded = () => {
+      const pending = pendingResumeTimeRef.current;
+      if (pending) {
+        pendingResumeTimeRef.current = null;
+        try {
+          videoEl.currentTime = pending.time;
+        } catch {
+          // Ignore seek error before ready
+        }
+        if (pending.shouldPlay) {
+          videoEl.play().catch(() => {});
+        }
+      }
+    };
+    videoEl.addEventListener('loadedmetadata', handleLoaded);
+    return () => {
+      videoEl.removeEventListener('loadedmetadata', handleLoaded);
+    };
+  }, [activeSrc, videoRef]);
+
+  // Main load / probe / strategy effect when video changes
   useEffect(() => {
     if (!currentVideo) {
+      handleCancelProcess();
       setDiagnosticReport(null);
+      setProbeResult(null);
+      setPlaybackPlan(null);
+      setPipelineError(null);
+      setSelectedAudioStreamIndex(null);
+      setActiveSrc(undefined);
       return;
     }
 
-    const filename = currentVideo.metadata?.filename || currentVideo.title || 'media.mkv';
-    const isMkv = filename.toLowerCase().endsWith('.mkv') || (currentVideo.metadata?.videoType && currentVideo.metadata.videoType.includes('matroska'));
+    let cancelled = false;
+    fallbackAttemptedRef.current.clear();
+    setPipelineError(null);
+    setError(null);
+    setProbeResult(null);
+    setPlaybackPlan(null);
+    setSelectedAudioStreamIndex(null);
 
-    if (currentVideo.originalFile) {
+    const filename = currentVideo.metadata?.filename || currentVideo.title || 'media';
+    const needsProbe =
+      shouldProbeBeforePlayback(localFilePath || filename, currentVideo.metadata?.videoType) ||
+      compatibilityMode !== 'auto';
+
+    // Default to original URL immediately when direct playback is expected
+    if (!needsProbe) {
+      setActiveSrc(currentVideo.url);
+    } else {
+      // Avoid loading raw incompatible MKV directly into <video> while probing in Electron
+      setActiveSrc(inElectron && localFilePath ? undefined : currentVideo.url);
+    }
+
+    // Legacy EBML header inspection only for browser-mode File objects (NEVER fetch().blob()!)
+    if (!inElectron && currentVideo.originalFile) {
       inspectMkvFile(currentVideo.originalFile, filename).then((rep) => {
-        setDiagnosticReport(rep);
+        if (!cancelled) setDiagnosticReport(rep);
       });
-    } else if (isMkv && currentVideo.url) {
-      fetch(currentVideo.url)
-        .then((res) => res.blob())
-        .then((blob) => inspectMkvFile(blob, filename))
-        .then((rep) => setDiagnosticReport(rep))
-        .catch(() => {});
     } else {
       setDiagnosticReport(null);
     }
-  }, [currentVideo]);
 
-  // Fast In-Browser MKV to MP4 Remuxer
-  const handleRemuxToMp4 = useCallback(async () => {
-    if (!currentVideo) return;
-    setIsRemuxing(true);
-    setRemuxProgress({ progress: 10, stage: 'Starting stream remux...' });
+    if (inElectron && localFilePath && needsProbe) {
+      setIsProbing(true);
+      Promise.all([getFfmpegStatus(), probeMediaFile(localFilePath)])
+        .then(async ([ffStatus, probe]) => {
+          if (cancelled) return;
+          setFfmpegStatus(ffStatus);
+          setIsProbing(false);
 
-    try {
-      let fileToRemux: Blob | File | null = currentVideo.originalFile || null;
-      if (!fileToRemux && currentVideo.url) {
-        setRemuxProgress({ progress: 20, stage: 'Reading media stream...' });
-        const res = await fetch(currentVideo.url);
-        fileToRemux = await res.blob();
-      }
+          if (!probe) {
+            setPipelineError({
+              errorCode: 'ffprobe_failed',
+              detail: 'Could not communicate with FFprobe service.'
+            });
+            return;
+          }
 
-      if (!fileToRemux) {
-        throw new Error('Media file not accessible for remuxing');
-      }
+          setProbeResult(probe);
+          const defaultAudio = probe.audioTracks.find((t) => t.isDefault) || probe.audioTracks[0];
+          setSelectedAudioStreamIndex(defaultAudio?.index ?? null);
 
-      const result = await remuxMkvToMp4(fileToRemux, (prog, stg) => {
-        setRemuxProgress({ progress: prog, stage: stg });
+          if (probe.success && onReportVideoMetadata) {
+            const v0 = probe.videoTracks[0];
+            onReportVideoMetadata(currentVideo.id, {
+              duration: probe.duration,
+              width: v0?.width || 0,
+              height: v0?.height || 0
+            });
+          }
+
+          const caps = detectBrowserCodecCapabilities();
+          const plan = selectPlaybackPlan(probe, {
+            capabilities: caps,
+            compatibilityMode,
+            selectedAudioStreamIndex: defaultAudio?.index ?? null,
+            ffmpegAvailable: Boolean(ffStatus?.available)
+          });
+          setPlaybackPlan(plan);
+
+          // Extract embedded text subtitles in parallel without blocking playback
+          if (probe.success && ffStatus?.available) {
+            void loadEmbeddedSubtitles(currentVideo.id, localFilePath, probe);
+          }
+
+          if (plan.strategy === 'direct' || plan.strategy === 'audio-only') {
+            setActiveSrc(currentVideo.url);
+          } else {
+            await executePlan(currentVideo, localFilePath, plan, probe, {
+              shouldPlay: settings.autoPlay
+            });
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setIsProbing(false);
+            setPipelineError({
+              errorCode: 'ffprobe_failed',
+              detail: 'Unexpected error inspecting media file.'
+            });
+          }
+        });
+    } else if (inElectron) {
+      // Refresh FFmpeg status silently so diagnostics modal is accurate
+      void getFfmpegStatus().then((st) => {
+        if (!cancelled) setFfmpegStatus(st);
       });
+    }
 
-      if (result.success && result.blobUrl) {
-        const savedCurrentTime = videoRef.current?.currentTime || 0;
+    return () => {
+      cancelled = true;
+      handleCancelProcess();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentVideo?.id, compatibilityMode, inElectron, localFilePath]);
 
-        // Update video element source directly to the remuxed MP4 stream
-        if (videoRef.current) {
-          videoRef.current.src = result.blobUrl;
-          videoRef.current.load();
-          videoRef.current.currentTime = savedCurrentTime;
-          videoRef.current.play().catch(() => {});
-        }
+  // Automatic fallback: if a direct MP4/WebM or remuxed video triggers HTML5 decode error (code 3/4),
+  // probe and escalate once (direct -> remux -> transcode) in Electron.
+  useEffect(() => {
+    if (!error || !currentVideo || !inElectron || !localFilePath) return;
+    if (mediaErrorCode !== 3 && mediaErrorCode !== 4) return;
+    if (isProbing || isProcessing) return;
 
-        // Re-inspect newly remuxed report
-        if (result.blob) {
-          inspectMkvFile(result.blob, currentVideo.metadata?.filename || 'video.mp4').then((r) => {
-            setDiagnosticReport(r);
+    const key = `${currentVideo.id}:${playbackPlan?.strategy || 'direct'}`;
+    if (fallbackAttemptedRef.current.has(key)) return;
+    fallbackAttemptedRef.current.add(key);
+
+    if (compatibilityMode === 'direct') return;
+
+    void (async () => {
+      const ffStatus = ffmpegStatus || (await getFfmpegStatus());
+      setFfmpegStatus(ffStatus);
+      const probe = probeResult || (await probeMediaFile(localFilePath));
+      if (!probe || !probe.success) {
+        if (probe) {
+          setProbeResult(probe);
+          setPipelineError({
+            errorCode: probe.errorCode || 'corrupted_file',
+            detail: probe.error || error
           });
         }
-
-        onShowToast('Video stream converted to MP4! Playing now.');
-      } else {
-        throw new Error(result.error || 'Remuxing failed');
+        return;
       }
-    } catch (err: unknown) {
-      const errMsg = err instanceof Error ? err.message : 'Failed to remux stream';
-      onShowToast(`Remux note: ${errMsg}`);
-    } finally {
-      setIsRemuxing(false);
+
+      setProbeResult(probe);
+      if (!ffStatus?.available) {
+        setPipelineError({
+          errorCode: 'ffmpeg_missing',
+          detail: ffStatus?.installInstructions || 'FFmpeg is required to recover playback.'
+        });
+        return;
+      }
+
+      const nextMode: PlaybackCompatibilityMode =
+        playbackPlan?.strategy === 'remux' ? 'transcode' : 'auto';
+      const forcedMode = nextMode === 'auto' && playbackPlan?.strategy === 'direct' ? 'remux' : nextMode;
+      const plan = selectPlaybackPlan(probe, {
+        capabilities: detectBrowserCodecCapabilities(),
+        compatibilityMode: forcedMode,
+        selectedAudioStreamIndex,
+        ffmpegAvailable: true
+      });
+      setPlaybackPlan(plan);
+      await executePlan(currentVideo, localFilePath, plan, probe, { shouldPlay: true });
+    })();
+  }, [
+    error,
+    mediaErrorCode,
+    currentVideo,
+    inElectron,
+    localFilePath,
+    isProbing,
+    isProcessing,
+    playbackPlan,
+    ffmpegStatus,
+    probeResult,
+    compatibilityMode,
+    selectedAudioStreamIndex,
+    executePlan
+  ]);
+
+  // Manual Remux (Lossless) trigger
+  const handleRemuxToMp4 = useCallback(async () => {
+    if (!currentVideo) return;
+
+    if (!inElectron || !localFilePath) {
+      // Browser-only mode: honest fallback from deprecated stub
+      const res = await remuxMkvToMp4(currentVideo.originalFile || new Blob());
+      onShowToast(res.error || 'FFmpeg desktop app required for lossless MKV remuxing.');
+      return;
     }
-  }, [currentVideo, onShowToast, videoRef]);
+
+    const ffStatus = ffmpegStatus || (await getFfmpegStatus());
+    setFfmpegStatus(ffStatus);
+    const probe = probeResult || (await probeMediaFile(localFilePath));
+    if (!probe || !probe.success) {
+      setPipelineError({
+        errorCode: probe?.errorCode || 'ffprobe_failed',
+        detail: probe?.error || 'Could not inspect file for remuxing.'
+      });
+      return;
+    }
+    setProbeResult(probe);
+
+    const plan = selectPlaybackPlan(probe, {
+      capabilities: detectBrowserCodecCapabilities(),
+      compatibilityMode: 'remux',
+      selectedAudioStreamIndex,
+      ffmpegAvailable: Boolean(ffStatus?.available)
+    });
+    setPlaybackPlan(plan);
+    await executePlan(currentVideo, localFilePath, plan, probe, {
+      preservePosition: videoRef.current?.currentTime || 0,
+      shouldPlay: true
+    });
+  }, [
+    currentVideo,
+    executePlan,
+    ffmpegStatus,
+    inElectron,
+    localFilePath,
+    onShowToast,
+    probeResult,
+    selectedAudioStreamIndex,
+    videoRef
+  ]);
+
+  // Manual Transcode to H.264 trigger
+  const handleTranscodeToH264 = useCallback(async () => {
+    if (!currentVideo || !inElectron || !localFilePath) {
+      onShowToast('H.264 transcoding requires the desktop app with FFmpeg installed.');
+      return;
+    }
+
+    const ffStatus = ffmpegStatus || (await getFfmpegStatus());
+    setFfmpegStatus(ffStatus);
+    const probe = probeResult || (await probeMediaFile(localFilePath));
+    if (!probe || !probe.success) {
+      setPipelineError({
+        errorCode: probe?.errorCode || 'ffprobe_failed',
+        detail: probe?.error || 'Could not inspect file for transcoding.'
+      });
+      return;
+    }
+    setProbeResult(probe);
+
+    const plan = selectPlaybackPlan(probe, {
+      capabilities: detectBrowserCodecCapabilities(),
+      compatibilityMode: 'transcode',
+      selectedAudioStreamIndex,
+      ffmpegAvailable: Boolean(ffStatus?.available)
+    });
+    setPlaybackPlan(plan);
+    await executePlan(currentVideo, localFilePath, plan, probe, {
+      preservePosition: videoRef.current?.currentTime || 0,
+      shouldPlay: true
+    });
+  }, [
+    currentVideo,
+    executePlan,
+    ffmpegStatus,
+    inElectron,
+    localFilePath,
+    onShowToast,
+    probeResult,
+    selectedAudioStreamIndex,
+    videoRef
+  ]);
+
+  // Switch audio track while preserving playback position & play state
+  const handleSelectAudioTrack = useCallback(
+    async (streamIndex: number) => {
+      if (!currentVideo || !probeResult || !localFilePath || !inElectron) return;
+      if (streamIndex === selectedAudioStreamIndex) return;
+
+      setSelectedAudioStreamIndex(streamIndex);
+      const savedTime = videoRef.current?.currentTime || 0;
+      const wasPlaying = Boolean(videoRef.current && !videoRef.current.paused);
+
+      // Re-run via lossless remux (or transcode if current strategy was transcode)
+      const mode: PlaybackCompatibilityMode =
+        playbackPlan?.strategy === 'transcode' ? 'transcode' : 'remux';
+
+      const plan = selectPlaybackPlan(probeResult, {
+        capabilities: detectBrowserCodecCapabilities(),
+        compatibilityMode: mode,
+        selectedAudioStreamIndex: streamIndex,
+        ffmpegAvailable: Boolean(ffmpegStatus?.available)
+      });
+      setPlaybackPlan(plan);
+
+      const track = probeResult.audioTracks.find((t) => t.index === streamIndex);
+      onShowToast(
+        `Switching audio to ${track?.title || (track?.language || 'track').toUpperCase()}...`
+      );
+
+      await executePlan(currentVideo, localFilePath, plan, probeResult, {
+        preservePosition: savedTime,
+        shouldPlay: wasPlaying
+      });
+    },
+    [
+      currentVideo,
+      executePlan,
+      ffmpegStatus?.available,
+      inElectron,
+      localFilePath,
+      onShowToast,
+      playbackPlan?.strategy,
+      probeResult,
+      selectedAudioStreamIndex,
+      videoRef
+    ]
+  );
 
   // Flush playback history helper
   const flushPlaybackHistory = useCallback(
@@ -260,10 +779,15 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       onSavePlaybackProgress(record);
       lastSavedWallTimeRef.current = Date.now();
     },
-    [librarySettings?.autoMarkWatched, librarySettings?.completionThresholdPercent, onSavePlaybackProgress, savedPlayback?.completionStatus, savedPlayback?.duration]
+    [
+      librarySettings?.autoMarkWatched,
+      librarySettings?.completionThresholdPercent,
+      onSavePlaybackProgress,
+      savedPlayback?.completionStatus,
+      savedPlayback?.duration
+    ]
   );
 
-  // Reset tracking when active video changes & flush previous video
   useEffect(() => {
     activeVideoRef.current = currentVideo;
     watchedSecondsRef.current = savedPlayback?.watchedSeconds || 0;
@@ -274,7 +798,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentVideo?.id]);
 
-  // Accumulate real watched seconds (ignores jumps > 2.5s) and save every ~7s
   useEffect(() => {
     latestProgressRef.current = { time: currentTime, duration };
     onTimeUpdate?.(currentTime, duration);
@@ -291,16 +814,19 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     lastSampledTimeRef.current = currentTime;
   }, [currentTime, duration, isPlaying, onTimeUpdate, flushPlaybackHistory]);
 
-  // Flush on pause
   useEffect(() => {
     if (!isPlaying && latestProgressRef.current.time >= 1) {
       flushPlaybackHistory(false);
     }
   }, [isPlaying, flushPlaybackHistory]);
 
-  // Flush on unmount and window close/unload
   useEffect(() => {
-    const handleBeforeUnload = () => flushPlaybackHistory(false);
+    const handleBeforeUnload = () => {
+      flushPlaybackHistory(false);
+      if (activeJobIdRef.current) {
+        void cancelMediaProcess(activeJobIdRef.current);
+      }
+    };
     window.addEventListener('beforeunload', handleBeforeUnload);
     return () => {
       window.removeEventListener('beforeunload', handleBeforeUnload);
@@ -308,7 +834,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     };
   }, [flushPlaybackHistory]);
 
-  // Report discovered duration & dimensions back to Smart Media Library
   useEffect(() => {
     if (
       currentVideo &&
@@ -325,12 +850,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     }
   }, [currentVideo, duration, videoWidth, videoHeight, onReportVideoMetadata]);
 
-  // Expose active player seekTo function to parent
   useEffect(() => {
     onRegisterSeek?.(seekTo);
   }, [seekTo, onRegisterSeek]);
 
-  // Cycle Aspect Ratio mode
   const cycleAspectRatio = useCallback(() => {
     const modes: AspectRatioMode[] = ['contain', 'cover', '16:9', '4:3', '21:9', 'fill'];
     const currentIndex = modes.indexOf(aspectRatio);
@@ -339,7 +862,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     onShowToast(`Aspect Ratio: ${nextMode.toUpperCase()}`);
   }, [aspectRatio, setAspectRatio, onShowToast]);
 
-  // Check saved playback position when video changes
   useEffect(() => {
     if (!currentVideo || !settings.autoResume || startAtZero) {
       setResumePrompt({ show: false, savedTime: 0 });
@@ -378,7 +900,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentVideo?.id, settings.autoResume, startAtZero, librarySettings?.resumeConfirmation]);
 
-  // Handle Controls Auto-hide on mouse inactivity
   const showControlsTemporarily = useCallback(() => {
     setControlsVisible(true);
     if (controlsTimeoutRef.current) {
@@ -391,17 +912,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     }, 2800);
   }, [isPlaying, contextMenuPos]);
 
-  const handleMouseMove = () => {
-    showControlsTemporarily();
-  };
-
+  const handleMouseMove = () => showControlsTemporarily();
   const handleMouseLeave = () => {
-    if (isPlaying) {
-      setControlsVisible(false);
-    }
+    if (isPlaying) setControlsVisible(false);
   };
 
-  // Right-click Context Menu
   const handleContextMenu = (e: React.MouseEvent) => {
     e.preventDefault();
     setContextMenuPos({ x: e.clientX, y: e.clientY });
@@ -414,15 +929,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     }
   }, [onAddBookmark, currentTime]);
 
-  // Capture pristine high-res screenshot of current frame
   const handleTakeScreenshot = useCallback(async () => {
     if (!videoRef.current) return;
 
-    // Trigger visual camera shutter flash effect
     setIsFlashing(true);
-    setTimeout(() => {
-      setIsFlashing(false);
-    }, 220);
+    setTimeout(() => setIsFlashing(false), 220);
 
     const result = await captureVideoScreenshot(
       videoRef.current,
@@ -447,7 +958,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     }
   }, [videoRef, currentVideo?.title, currentTime, subtitleSettings.enabled, activeCue, onShowToast]);
 
-  // Keyboard Shortcuts Hook
   useKeyboardShortcuts({
     onTogglePlay: togglePlay,
     onSeek: (secs) => seekRelative(secs),
@@ -483,7 +993,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     }
   });
 
-  // Aspect ratio styling calculation
   const getVideoStyle = (): React.CSSProperties => {
     switch (aspectRatio) {
       case 'cover':
@@ -503,6 +1012,19 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   };
 
   const currentVideoBookmarks = bookmarks.filter((bm) => currentVideo && bm.videoId === currentVideo.id);
+  const formattedPipelineError = pipelineError
+    ? formatMediaErrorMessage(
+        pipelineError.errorCode,
+        pipelineError.detail,
+        inElectron ? window.electronAPI?.platform : 'linux'
+      )
+    : null;
+  const hasVisibleError = Boolean(formattedPipelineError || (error && !isProbing && !isProcessing));
+  const isMkvFile = Boolean(
+    probeResult?.container === 'mkv' ||
+      diagnosticReport?.isMkv ||
+      currentVideo?.metadata?.filename?.toLowerCase().endsWith('.mkv')
+  );
 
   return (
     <div
@@ -517,7 +1039,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       {/* 1. Main HTML5 Video Surface */}
       <video
         ref={videoRef}
-        src={currentVideo?.url}
+        src={activeSrc}
         style={getVideoStyle()}
         playsInline
         crossOrigin="anonymous"
@@ -525,7 +1047,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         className="w-full h-full max-h-screen transition-all duration-200"
       />
 
-      {/* Audio Visualizer Overlay (When video is not rendered in MKV or audio-only mode) */}
+      {/* Audio Visualizer Overlay */}
       <AudioVisualizerOverlay
         currentVideo={currentVideo}
         isPlaying={isPlaying}
@@ -533,30 +1055,26 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         videoWidth={videoWidth}
         videoHeight={videoHeight}
         diagnosticReport={diagnosticReport}
+        probeResult={probeResult}
+        suppressOverlay={isProbing || isProcessing || hasVisibleError}
         onOpenDiagnostics={() => setIsDiagnosticsOpen(true)}
         onTriggerFastRemux={handleRemuxToMp4}
-        isRemuxing={isRemuxing}
+        onTriggerTranscode={inElectron ? handleTranscodeToH264 : undefined}
+        isRemuxing={isProcessing}
       />
 
-      {/* Shutter Flash Animation */}
       {isFlashing && (
         <div className="absolute inset-0 z-50 bg-white pointer-events-none transition-opacity duration-200" />
       )}
 
-      {/* Screenshot Saved Notification Floating Card */}
-      <ScreenshotNotification
-        data={screenshotData}
-        onClose={() => setScreenshotData(null)}
-      />
+      <ScreenshotNotification data={screenshotData} onClose={() => setScreenshotData(null)} />
 
-      {/* 2. Subtitle Renderer Layer */}
       <SubtitleOverlay
         cue={activeCue}
         settings={subtitleSettings}
         controlsVisible={controlsVisible}
       />
 
-      {/* 3. Interactive Gesture Overlay (Seek ripples, click play/pause, volume swipe, drag/drop) */}
       <GestureOverlay
         isPlaying={isPlaying}
         volume={volume}
@@ -570,8 +1088,65 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         skipSeconds={settings.skipSeconds}
       />
 
-      {/* 4. Loading Buffering State Animation */}
-      {isBuffering && (
+      {/* Probing / Remuxing / Transcoding Progress Overlay */}
+      {(isProbing || isProcessing) && (
+        <div className="absolute inset-0 z-30 flex flex-col items-center justify-center bg-black/80 backdrop-blur-sm p-6">
+          <div className="w-full max-w-md p-5 rounded-2xl bg-[#0e121a] border border-cyan-500/30 shadow-2xl space-y-3">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <RefreshCw className="w-5 h-5 text-cyan-400 animate-spin shrink-0" />
+                <div className="min-w-0">
+                  <div className="text-sm font-bold text-white truncate">
+                    {isProbing
+                      ? 'Inspecting container & codecs...'
+                      : playbackPlan?.strategy === 'transcode'
+                        ? 'Transcoding video to H.264'
+                        : 'Preparing lossless remux'}
+                  </div>
+                  <div className="text-[11px] text-gray-400 truncate font-mono-time">
+                    {isProbing
+                      ? currentVideo?.metadata?.filename || 'Reading stream headers'
+                      : processProgress.stage || 'Starting FFmpeg...'}
+                  </div>
+                </div>
+              </div>
+              {isProcessing && (
+                <span className="text-xs font-mono-time font-bold text-cyan-300 shrink-0">
+                  {processProgress.progress}%
+                </span>
+              )}
+            </div>
+
+            {isProcessing && (
+              <>
+                <div className="w-full h-2 rounded-full bg-white/10 overflow-hidden">
+                  <div
+                    className="h-full bg-cyan-400 transition-all duration-150"
+                    style={{ width: `${Math.max(2, processProgress.progress)}%` }}
+                  />
+                </div>
+                <div className="flex items-center justify-between text-[11px] font-mono-time text-gray-400">
+                  <span>
+                    {processProgress.speed ? `Speed ${processProgress.speed}` : 'Preparing...'}
+                    {processProgress.fps ? ` • ${processProgress.fps} fps` : ''}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleCancelProcess}
+                    className="px-2.5 py-1 rounded-lg bg-red-500/20 hover:bg-red-500/30 border border-red-500/40 text-red-200 font-semibold flex items-center gap-1 cursor-pointer"
+                  >
+                    <XCircle className="w-3.5 h-3.5" />
+                    <span>Cancel</span>
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Buffering Indicator */}
+      {isBuffering && !isProbing && !isProcessing && (
         <div className="absolute inset-0 z-20 flex flex-col items-center justify-center pointer-events-none bg-black/30 backdrop-blur-xs">
           <div className="p-4 rounded-3xl glass-panel flex flex-col items-center gap-3">
             <Loader2 className="w-10 h-10 text-cyan-400 animate-spin" />
@@ -582,41 +1157,79 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         </div>
       )}
 
-      {/* 5. Error Screen Recovery State */}
-      {error && (
+      {/* Actionable Error Screen Recovery State */}
+      {hasVisibleError && (
         <div className="absolute inset-0 z-35 flex flex-col items-center justify-center p-6 bg-black/90 text-center">
           <div className="w-16 h-16 rounded-2xl bg-red-500/20 border border-red-500/40 flex items-center justify-center mb-4">
             <AlertTriangle className="w-8 h-8 text-red-400" />
           </div>
-          <h3 className="text-xl font-bold text-white mb-1.5">Unable to play video</h3>
-          <p className="text-xs text-gray-300 max-w-sm mb-6 leading-relaxed">
-            {error}. The browser may not support this specific video container or codec.
+          <h3 className="text-xl font-bold text-white mb-1.5">
+            {formattedPipelineError?.title || 'Unable to play video'}
+          </h3>
+          <p className="text-xs text-gray-300 max-w-md mb-2 leading-relaxed">
+            {formattedPipelineError?.message || error}
           </p>
-          <div className="flex flex-wrap items-center justify-center gap-3">
+          {formattedPipelineError?.suggestion && (
+            <div className="max-w-lg mb-6 px-3.5 py-2 rounded-xl bg-white/5 border border-white/10 text-[11px] font-mono-time text-cyan-300">
+              {formattedPipelineError.suggestion}
+            </div>
+          )}
+          <div className="flex flex-wrap items-center justify-center gap-2.5">
+            {inElectron && localFilePath && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => void handleRemuxToMp4()}
+                  className="px-4 py-2.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-black font-bold text-xs tracking-wide transition-colors flex items-center gap-2 cursor-pointer"
+                >
+                  <Zap className="w-4 h-4 fill-black" />
+                  <span>Remux (Lossless)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleTranscodeToH264()}
+                  className="px-4 py-2.5 rounded-xl bg-white/10 hover:bg-white/15 border border-white/10 text-white text-xs font-semibold transition-colors flex items-center gap-2 cursor-pointer"
+                >
+                  <Cpu className="w-4 h-4 text-cyan-400" />
+                  <span>Transcode to H.264</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIsDiagnosticsOpen(true)}
+                  className="px-4 py-2.5 rounded-xl bg-white/10 hover:bg-white/15 border border-white/10 text-white text-xs font-semibold transition-colors flex items-center gap-2 cursor-pointer"
+                >
+                  <Wrench className="w-4 h-4 text-cyan-400" />
+                  <span>Diagnostics</span>
+                </button>
+              </>
+            )}
             <button
               type="button"
               onClick={onBackToLibrary}
-              className="px-4 py-2.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-black font-bold text-xs tracking-wide transition-colors flex items-center gap-2"
+              className="px-4 py-2.5 rounded-xl bg-white/10 hover:bg-white/15 text-white text-xs font-semibold transition-colors flex items-center gap-2 cursor-pointer"
             >
               <FolderOpen className="w-4 h-4" />
-              <span>Choose Another File</span>
+              <span>Library</span>
             </button>
-            <button
-              type="button"
-              onClick={() => {
-                setError(null);
-                onAddSampleVideos();
-              }}
-              className="px-4 py-2.5 rounded-xl bg-white/10 hover:bg-white/15 text-white text-xs font-semibold transition-colors flex items-center gap-2"
-            >
-              <Sparkles className="w-4 h-4 text-cyan-400" />
-              <span>Load Sample Movies</span>
-            </button>
+            {!inElectron && (
+              <button
+                type="button"
+                onClick={() => {
+                  setError(null);
+                  setPipelineError(null);
+                  onAddSampleVideos();
+                }}
+                className="px-4 py-2.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-black text-xs font-bold transition-colors flex items-center gap-2 cursor-pointer"
+              >
+                <Sparkles className="w-4 h-4" />
+                <span>Load Sample Movies</span>
+              </button>
+            )}
           </div>
         </div>
       )}
 
-      {/* 6. Resume Playback Banner */}
+      {/* Resume Playback Banner */}
       <ResumePrompt
         show={resumePrompt.show}
         savedTime={resumePrompt.savedTime}
@@ -647,7 +1260,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         onDismiss={() => setResumePrompt({ show: false, savedTime: 0 })}
       />
 
-      {/* 7. Top Header Information Bar */}
+      {/* Top Header Information Bar */}
       <div
         className={`transition-opacity duration-200 ${
           controlsVisible ? 'opacity-100' : 'opacity-0 pointer-events-none'
@@ -667,11 +1280,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           bookmarkCount={currentVideoBookmarks.length}
           onTakeScreenshot={handleTakeScreenshot}
           onOpenDiagnostics={() => setIsDiagnosticsOpen(true)}
-          isMkv={Boolean(diagnosticReport?.isMkv || currentVideo?.metadata?.filename?.toLowerCase().endsWith('.mkv'))}
+          isMkv={isMkvFile}
         />
       </div>
 
-      {/* 8. Bottom Playback Controls Bar */}
+      {/* Bottom Playback Controls Bar */}
       <div
         className={`transition-opacity duration-200 ${
           controlsVisible ? 'opacity-100' : 'opacity-0 pointer-events-none'
@@ -691,6 +1304,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           settings={settings}
           subtitleSettings={subtitleSettings}
           bookmarks={bookmarks}
+          activeVideoUrl={activeSrc}
+          audioTracks={probeResult?.audioTracks || []}
+          selectedAudioStreamIndex={selectedAudioStreamIndex}
+          onSelectAudioTrack={(idx) => void handleSelectAudioTrack(idx)}
           onTogglePlay={togglePlay}
           onSeek={seekTo}
           onSeekRelative={seekRelative}
@@ -716,7 +1333,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         />
       </div>
 
-      {/* 9. Sleek Right-Click Context Menu */}
+      {/* Right-Click Context Menu */}
       <PlayerContextMenu
         position={contextMenuPos}
         isOpen={Boolean(contextMenuPos)}
@@ -750,27 +1367,38 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         onOpenBookmarks={onToggleBookmarks}
         onTakeScreenshot={handleTakeScreenshot}
         onOpenDiagnostics={() => setIsDiagnosticsOpen(true)}
-        isMkv={Boolean(diagnosticReport?.isMkv || currentVideo?.metadata?.filename?.toLowerCase().endsWith('.mkv'))}
+        isMkv={isMkvFile}
         onShowStats={() => {
           onShowToast(
-            `${currentVideo?.metadata?.resolution || '1080p'} • ${
-              currentVideo?.metadata?.videoType || 'video/mp4'
+            `${currentVideo?.metadata?.resolution || `${videoWidth}×${videoHeight}`} • ${
+              playbackPlan?.strategy ? playbackPlan.strategy.toUpperCase() : 'DIRECT'
             } • Buffer ${Math.round(bufferedPercent)}%`
           );
         }}
       />
 
-      {/* 10. MKV Stream & Video Diagnostics Modal */}
+      {/* Stream & MKV Diagnostics Modal */}
       <MkvDiagnosticsModal
         isOpen={isDiagnosticsOpen}
         onClose={() => setIsDiagnosticsOpen(false)}
         currentVideo={currentVideo}
         report={diagnosticReport}
+        probeResult={probeResult}
+        playbackPlan={playbackPlan}
+        ffmpegStatus={ffmpegStatus}
+        selectedAudioStreamIndex={selectedAudioStreamIndex}
+        onSelectAudioTrack={(idx) => void handleSelectAudioTrack(idx)}
+        compatibilityMode={compatibilityMode}
+        onChangeCompatibilityMode={(mode) =>
+          onUpdatePlayerSettings({ playbackCompatibilityMode: mode })
+        }
         videoWidth={videoWidth}
         videoHeight={videoHeight}
         onRemuxToMp4={handleRemuxToMp4}
-        isRemuxing={isRemuxing}
-        remuxProgress={remuxProgress}
+        onTranscodeToH264={inElectron ? handleTranscodeToH264 : undefined}
+        onCancelProcess={handleCancelProcess}
+        isRemuxing={isProcessing}
+        remuxProgress={processProgress}
         onShowToast={onShowToast}
       />
     </div>

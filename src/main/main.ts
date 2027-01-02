@@ -9,6 +9,7 @@ import { destroySystemTray, setupSystemTray } from './menus/trayMenu';
 import { libraryDatabase } from './services/libraryDatabase';
 import { libraryScanner } from './services/libraryScanner';
 import { logger } from './services/logger';
+import { mediaProcessor } from './services/mediaProcessor';
 import { powerService } from './services/powerService';
 import { createMainWindow, getMainWindow } from './windows/mainWindow';
 
@@ -149,6 +150,7 @@ if (!gotSingleInstanceLock) {
     } catch {
       // Ignore shortcut teardown errors on unsupported portals
     }
+    mediaProcessor.cleanup();
     libraryScanner.cleanup();
     libraryDatabase.flushSyncOnExit();
     powerService.cleanup();

@@ -46,6 +46,7 @@ export function useVideoPlayer({
   const [isPip, setIsPip] = useState(false);
   const [aspectRatio, setAspectRatio] = useState<AspectRatioMode>(settings.defaultAspectRatio ?? 'contain');
   const [error, setError] = useState<string | null>(null);
+  const [mediaErrorCode, setMediaErrorCode] = useState<number | null>(null);
   const [activeCue, setActiveCue] = useState<SubtitleCue | null>(null);
   const [videoWidth, setVideoWidth] = useState<number>(0);
   const [videoHeight, setVideoHeight] = useState<number>(0);
@@ -382,6 +383,7 @@ export function useVideoPlayer({
       setDuration(video.duration || 0);
       setIsBuffering(false);
       setError(null);
+      setMediaErrorCode(null);
 
       const w = video.videoWidth || 0;
       const h = video.videoHeight || 0;
@@ -400,6 +402,7 @@ export function useVideoPlayer({
       setIsBuffering(false);
       setIsPlaying(true);
       setError(null);
+      setMediaErrorCode(null);
 
       const w = video.videoWidth || 0;
       const h = video.videoHeight || 0;
@@ -427,9 +430,13 @@ export function useVideoPlayer({
       setIsBuffering(false);
       setIsPlaying(false);
       const mediaError = video.error;
+      const code = mediaError?.code ?? null;
+      setMediaErrorCode(code);
       let msg = 'Unable to play this video format.';
-      if (mediaError?.code === 3) msg = 'Video decoding error occurred.';
-      if (mediaError?.code === 4) msg = 'Format or codec not supported by browser.';
+      if (code === 1) msg = 'Video loading was aborted.';
+      else if (code === 2) msg = 'A media streaming error occurred while reading the file.';
+      else if (code === 3) msg = 'Video decoding error occurred (unsupported or corrupted codec stream).';
+      else if (code === 4) msg = 'Container format or codec is not supported by Electron Chromium.';
       setError(msg);
     };
 
@@ -503,6 +510,8 @@ export function useVideoPlayer({
     setIsAudioOnly,
     error,
     setError,
+    mediaErrorCode,
+    setMediaErrorCode,
     activeCue,
     togglePlay,
     play,

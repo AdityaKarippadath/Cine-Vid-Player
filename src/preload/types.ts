@@ -1,12 +1,18 @@
 import {
   AppInfo,
   DirectoryScanResult,
+  ExtractedSubtitleResult,
+  FfmpegStatus,
   LibraryDatabaseSnapshot,
   LibraryFolder,
   LibraryPlaylistRecord,
   LibraryScanProgress,
   LibraryVideoRecord,
   MediaFileInfo,
+  MediaPrepareRequest,
+  MediaProbeResult,
+  MediaProcessProgress,
+  MediaProcessResult,
   MenuAction,
   NativeNotificationOptions,
   OpenFileDialogResult,
@@ -95,6 +101,15 @@ export interface ElectronAPI {
   reorderLibraryPlaylist: (playlistId: string, orderedVideoIds: string[]) => Promise<boolean>;
   onLibraryScanProgress: (callback: (progress: LibraryScanProgress) => void) => () => void;
   onLibraryUpdated: (callback: () => void) => () => void;
+
+  // Media Probing, Remuxing & Transcoding (FFprobe / FFmpeg)
+  getFfmpegStatus: (forceRefresh?: boolean) => Promise<FfmpegStatus>;
+  probeMediaFile: (filePath: string) => Promise<MediaProbeResult>;
+  prepareMediaPlayback: (req: MediaPrepareRequest) => Promise<MediaProcessResult>;
+  cancelMediaProcess: (jobId?: string) => Promise<boolean>;
+  extractEmbeddedSubtitle: (filePath: string, streamIndex: number) => Promise<ExtractedSubtitleResult>;
+  clearMediaCache: () => Promise<{ clearedBytes: number; deletedFiles: number }>;
+  onMediaProcessProgress: (callback: (progress: MediaProcessProgress) => void) => () => void;
 
   // Auto Updater
   checkForUpdates: () => Promise<UpdateStatus>;

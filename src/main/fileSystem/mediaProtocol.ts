@@ -31,7 +31,8 @@ const CORS_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
   'Access-Control-Allow-Headers': 'Range, Content-Type, Accept',
   'Access-Control-Expose-Headers': 'Accept-Ranges, Content-Length, Content-Range, Content-Type',
-  'Accept-Ranges': 'bytes'
+  'Accept-Ranges': 'bytes',
+  'X-Content-Type-Options': 'nosniff'
 };
 
 function getMimeType(filePath: string): string {
@@ -50,6 +51,10 @@ function resolveFilePathFromMediaUrl(rawUrl: string): string {
 
   let filePath = decodeURIComponent(stripped);
 
+  if (filePath.includes('\0')) {
+    throw new Error('Invalid null byte in media path');
+  }
+
   if (process.platform === 'win32' && /^[a-zA-Z]:[/\\]/.test(filePath)) {
     filePath = path.normalize(filePath);
   } else if (process.platform === 'win32' && /^[a-zA-Z][/\\]/.test(filePath)) {
@@ -59,13 +64,14 @@ function resolveFilePathFromMediaUrl(rawUrl: string): string {
     filePath = '/' + filePath;
   }
 
-  return filePath;
+  return path.resolve(filePath);
 }
 
 function parseByteRange(
   rangeHeader: string,
   fileSize: number
 ): { start: number; end: number } | null {
+  if (fileSize <= 0) return null;
   const match = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
   if (!match) return null;
 
@@ -169,6 +175,17 @@ export function setupMediaProtocolHandler() {
           return new Response(webStream, { status: 206, headers });
         }
 
+        if (fileSize === 0) {
+          return new Response(request.method === 'HEAD' ? null : new Uint8Array(0), {
+            status: 200,
+            headers: {
+              ...CORS_HEADERS,
+              'Content-Type': mimeType,
+              'Content-Length': '0'
+            }
+          });
+        }
+
         const headers = {
           ...CORS_HEADERS,
           'Content-Type': mimeType,
@@ -183,7 +200,20 @@ export function setupMediaProtocolHandler() {
         const webStream = Readable.toWeb(nodeStream) as ReadableStream<Uint8Array>;
         return new Response(webStream, { status: 200, headers });
       } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
         logger.error(`Error handling media protocol for ${request.url}`, err);
+        if (code === 'EACCES' || code === 'EPERM') {
+          return new Response('Access denied to media file', {
+            status: 403,
+            headers: CORS_HEADERS
+          });
+        }
+        if (err instanceof Error && err.message.includes('null byte')) {
+          return new Response('Invalid media path', {
+            status: 400,
+            headers: CORS_HEADERS
+          });
+        }
         return new Response('Media file not found or inaccessible', {
           status: 404,
           headers: CORS_HEADERS

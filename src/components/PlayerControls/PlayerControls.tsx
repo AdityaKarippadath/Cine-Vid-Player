@@ -16,9 +16,13 @@ import {
   Sparkles,
   Bookmark,
   BookmarkPlus,
-  Camera
+  Camera,
+  AudioLines,
+  Check
 } from 'lucide-react';
 import { PlaylistItem, PlayerSettings, SubtitleSettings, AspectRatioMode, VideoBookmark } from '../../types';
+import { MediaTrackInfo } from '../../shared/types';
+import { formatAudioCodecLabel } from '../../utils/playbackStrategy';
 import { formatTime, formatRemainingTime } from '../../utils/formatTime';
 import { Timeline } from '../Timeline/Timeline';
 import { VolumeControl } from '../VolumeControl/VolumeControl';
@@ -59,6 +63,10 @@ interface PlayerControlsProps {
   onQuickAddBookmark?: () => void;
   onSelectBookmark?: (bookmark: VideoBookmark) => void;
   onTakeScreenshot?: () => void;
+  activeVideoUrl?: string;
+  audioTracks?: MediaTrackInfo[];
+  selectedAudioStreamIndex?: number | null;
+  onSelectAudioTrack?: (streamIndex: number) => void;
 }
 
 export const PlayerControls: React.FC<PlayerControlsProps> = ({
@@ -93,10 +101,15 @@ export const PlayerControls: React.FC<PlayerControlsProps> = ({
   onToggleBookmarks,
   onQuickAddBookmark,
   onSelectBookmark,
-  onTakeScreenshot
+  onTakeScreenshot,
+  activeVideoUrl,
+  audioTracks = [],
+  selectedAudioStreamIndex = null,
+  onSelectAudioTrack
 }) => {
   const [showSpeedMenu, setShowSpeedMenu] = useState(false);
   const [showSubMenu, setShowSubMenu] = useState(false);
+  const [showAudioMenu, setShowAudioMenu] = useState(false);
   const [showRemainingTime, setShowRemainingTime] = useState(settings.showRemainingTime ?? false);
 
   const formattedCurrentTime = formatTime(currentTime, duration >= 3600);
@@ -119,7 +132,7 @@ export const PlayerControls: React.FC<PlayerControlsProps> = ({
           bookmarks={currentVideoBookmarks}
           onSelectBookmark={onSelectBookmark}
           videoId={currentVideo?.id}
-          videoUrl={currentVideo?.url}
+          videoUrl={activeVideoUrl || currentVideo?.url}
         />
       </div>
 
@@ -291,6 +304,69 @@ export const PlayerControls: React.FC<PlayerControlsProps> = ({
             </button>
           </Tooltip>
 
+          {/* Audio Track Switcher (when multiple tracks exist) */}
+          {audioTracks.length > 1 && onSelectAudioTrack && (
+            <div className="relative">
+              <Tooltip content="Audio Track">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowAudioMenu(!showAudioMenu);
+                    setShowSubMenu(false);
+                    setShowSpeedMenu(false);
+                  }}
+                  aria-label="Audio tracks menu"
+                  className={`p-2 rounded-xl transition-colors flex items-center gap-1 ${
+                    showAudioMenu
+                      ? 'text-cyan-400 bg-cyan-500/20 border border-cyan-500/40'
+                      : 'text-gray-300 hover:text-white hover:bg-white/10'
+                  }`}
+                >
+                  <AudioLines className="w-4 h-4" />
+                </button>
+              </Tooltip>
+
+              {showAudioMenu && (
+                <div className="absolute bottom-full right-0 mb-2 w-60 rounded-xl bg-[#0e121a]/95 border border-white/10 shadow-2xl p-1.5 backdrop-blur-md z-50">
+                  <div className="px-2.5 py-1.5 text-[10px] font-bold uppercase tracking-wider text-gray-400 border-b border-white/5 mb-1">
+                    Audio Tracks
+                  </div>
+                  {audioTracks.map((track) => {
+                    const isSelected = selectedAudioStreamIndex === track.index;
+                    const codecLabel = formatAudioCodecLabel(track.audioCodecFamily, track.codecName);
+                    const lang = track.language ? track.language.toUpperCase() : 'UND';
+                    return (
+                      <button
+                        key={track.index}
+                        type="button"
+                        onClick={() => {
+                          onSelectAudioTrack(track.index);
+                          setShowAudioMenu(false);
+                        }}
+                        className={`w-full px-2.5 py-2 rounded-lg text-left text-xs flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                          isSelected
+                            ? 'bg-cyan-500/20 text-cyan-200 font-semibold'
+                            : 'text-gray-200 hover:bg-white/10'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="truncate">
+                            {track.title || `${lang} • ${codecLabel}`}
+                          </div>
+                          <div className="text-[10px] text-gray-400 font-mono-time">
+                            {lang} • {codecLabel}
+                            {track.channels ? ` • ${track.channels}ch` : ''}
+                          </div>
+                        </div>
+                        {isSelected && <Check className="w-3.5 h-3.5 text-cyan-400 shrink-0" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Subtitles Menu Button */}
           <div className="relative">
             <Tooltip content="Subtitles / Closed Captions" shortcut="C">
@@ -299,6 +375,7 @@ export const PlayerControls: React.FC<PlayerControlsProps> = ({
                 onClick={() => {
                   setShowSubMenu(!showSubMenu);
                   setShowSpeedMenu(false);
+                  setShowAudioMenu(false);
                 }}
                 aria-label="Subtitles menu"
                 className={`p-2 rounded-xl transition-colors flex items-center gap-1 ${
@@ -333,6 +410,7 @@ export const PlayerControls: React.FC<PlayerControlsProps> = ({
                 onClick={() => {
                   setShowSpeedMenu(!showSpeedMenu);
                   setShowSubMenu(false);
+                  setShowAudioMenu(false);
                 }}
                 aria-label="Playback speed"
                 className="px-2.5 py-1.5 rounded-xl bg-white/5 hover:bg-white/15 text-gray-200 hover:text-white transition-colors flex items-center gap-1 text-xs font-mono-time font-bold border border-white/5"

@@ -314,3 +314,180 @@ export interface UpdateStatus {
   progress?: number;
   error?: string;
 }
+
+// ============================================================
+// Media Probing, Playback Strategy & FFmpeg Pipeline Types
+// ============================================================
+
+export type ContainerFormat =
+  | 'mkv'
+  | 'mp4'
+  | 'webm'
+  | 'mov'
+  | 'avi'
+  | 'mpeg-ts'
+  | 'unknown';
+
+export type VideoCodecFamily =
+  | 'h264'
+  | 'hevc'
+  | 'av1'
+  | 'vp8'
+  | 'vp9'
+  | 'mpeg4'
+  | 'mpeg2'
+  | 'unknown';
+
+export type AudioCodecFamily =
+  | 'aac'
+  | 'mp3'
+  | 'opus'
+  | 'vorbis'
+  | 'ac3'
+  | 'eac3'
+  | 'dts'
+  | 'flac'
+  | 'pcm'
+  | 'unknown';
+
+export type PlaybackStrategy = 'direct' | 'remux' | 'transcode' | 'audio-only' | 'error';
+
+export type PlaybackCompatibilityMode = 'auto' | 'direct' | 'remux' | 'transcode';
+
+export type MediaErrorCode =
+  | 'ffmpeg_missing'
+  | 'ffprobe_failed'
+  | 'file_not_found'
+  | 'access_denied'
+  | 'corrupted_file'
+  | 'no_playable_stream'
+  | 'unsupported_container'
+  | 'unsupported_video_codec'
+  | 'unsupported_audio_codec'
+  | 'invalid_byte_range'
+  | 'process_canceled'
+  | 'process_failed';
+
+export interface MediaTrackInfo {
+  index: number;
+  type: 'video' | 'audio' | 'subtitle';
+  codecName: string;
+  codecLongName?: string;
+  profile?: string;
+  language?: string;
+  title?: string;
+  isDefault?: boolean;
+  isForced?: boolean;
+  // Video fields
+  width?: number;
+  height?: number;
+  fps?: number;
+  pixelFormat?: string;
+  bitRate?: number;
+  // Audio fields
+  sampleRate?: number;
+  channels?: number;
+  channelLayout?: string;
+  // Normalized classification
+  videoCodecFamily?: VideoCodecFamily;
+  audioCodecFamily?: AudioCodecFamily;
+  isTextSubtitle?: boolean;
+}
+
+export interface MediaProbeResult {
+  success: boolean;
+  filePath: string;
+  fileSize: number;
+  container: ContainerFormat;
+  formatName?: string;
+  formatLongName?: string;
+  duration: number;
+  bitRate?: number;
+  videoTracks: MediaTrackInfo[];
+  audioTracks: MediaTrackInfo[];
+  subtitleTracks: MediaTrackInfo[];
+  errorCode?: MediaErrorCode;
+  error?: string;
+}
+
+export interface FfmpegStatus {
+  available: boolean;
+  ffmpegPath?: string;
+  ffprobePath?: string;
+  source: 'bundled' | 'system' | 'missing';
+  version?: string;
+  hardwareEncoders: string[];
+  hasLibx264: boolean;
+  hasLibvpxVp9: boolean;
+  hasAac: boolean;
+  installInstructions: string;
+}
+
+export interface BrowserCodecCapabilities {
+  containers: Record<Exclude<ContainerFormat, 'unknown'>, boolean>;
+  video: Record<Exclude<VideoCodecFamily, 'unknown'>, boolean>;
+  audio: Record<Exclude<AudioCodecFamily, 'unknown'>, boolean>;
+}
+
+export interface PlaybackPlan {
+  strategy: PlaybackStrategy;
+  targetContainer: 'original' | 'mp4' | 'webm';
+  copyVideo: boolean;
+  copyAudio: boolean;
+  transcodeVideoToH264: boolean;
+  transcodeAudioToAac: boolean;
+  reason: string;
+  warnings: string[];
+  errorCode?: MediaErrorCode;
+  selectedAudioStreamIndex?: number;
+}
+
+export interface MediaPrepareRequest {
+  jobId: string;
+  filePath: string;
+  strategy: 'remux' | 'transcode';
+  targetContainer?: 'mp4' | 'webm';
+  audioStreamIndex?: number | null;
+  copyVideo: boolean;
+  copyAudio: boolean;
+  preferHardwareAccel?: boolean;
+  duration?: number;
+  compatibilityMode?: PlaybackCompatibilityMode;
+}
+
+export interface MediaProcessProgress {
+  jobId: string;
+  filePath: string;
+  strategy: 'remux' | 'transcode';
+  stage: string;
+  percent: number;
+  fps?: number;
+  speed?: string;
+  currentTimeSec?: number;
+  encoder?: string;
+}
+
+export interface MediaProcessResult {
+  success: boolean;
+  jobId: string;
+  strategy: 'direct' | 'remux' | 'transcode';
+  cached: boolean;
+  outputPath?: string;
+  mediaUrl?: string;
+  outputSize?: number;
+  encoderUsed?: string;
+  audioMode?: 'copy' | 'aac' | 'none';
+  errorCode?: MediaErrorCode;
+  error?: string;
+  canceled?: boolean;
+}
+
+export interface ExtractedSubtitleResult {
+  success: boolean;
+  streamIndex: number;
+  format: 'webvtt';
+  vttContent?: string;
+  error?: string;
+  isBitmapSubtitle?: boolean;
+}
+

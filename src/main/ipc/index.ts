@@ -1,5 +1,6 @@
 import { registerFileIpc } from './fileIpc';
 import { registerLibraryIpc } from './libraryIpc';
+import { registerMediaIpc } from './mediaIpc';
 import { registerPowerIpc } from './powerIpc';
 import { registerStoreIpc } from './storeIpc';
 import { registerUpdateIpc } from './updateIpc';
@@ -10,6 +11,7 @@ export function registerAllIpcHandlers(): void {
   registerFileIpc();
   registerStoreIpc();
   registerLibraryIpc();
+  registerMediaIpc();
   registerPowerIpc();
   registerUpdateIpc();
 }
