@@ -6,7 +6,6 @@ import {
   X,
   Plus,
   Trash2,
-  Sparkles,
   FolderPlus,
   Folder,
   RefreshCw,
@@ -41,7 +40,6 @@ interface PlaylistPanelProps {
   onReorderPlaylist: (fromIndex: number, toIndex: number) => void;
   onAddLocalFiles: (files: FileList) => void;
   onAddPlaylistItems?: (items: PlaylistItemType[]) => void;
-  onAddSampleVideos: () => void;
   onClearPlaylist: () => void;
   onSeek?: (time: number) => void;
   onAddBookmark?: (label?: string, color?: string, time?: number) => void;
@@ -66,7 +64,6 @@ export const PlaylistPanel: React.FC<PlaylistPanelProps> = ({
   onReorderPlaylist,
   onAddLocalFiles,
   onAddPlaylistItems,
-  onAddSampleVideos,
   onClearPlaylist,
   onSeek = () => {},
   onAddBookmark = () => {},
@@ -254,7 +251,7 @@ export const PlaylistPanel: React.FC<PlaylistPanelProps> = ({
             {/* Tab 1: Playlist View */}
             {activeTab === 'playlist' && (
               <div className="flex-1 flex flex-col min-h-0">
-                {/* Action Bar: Add File / Load Samples */}
+                {/* Action Bar: Add File */}
                 <div className="p-3 bg-[#181a20]/60 border-b border-white/5 flex items-center gap-2">
                   <button
                     type="button"
@@ -272,16 +269,6 @@ export const PlaylistPanel: React.FC<PlaylistPanelProps> = ({
                     onChange={handleFileChange}
                     className="hidden"
                   />
-
-                  <button
-                    type="button"
-                    onClick={onAddSampleVideos}
-                    className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-gray-200 hover:text-white text-xs font-medium transition-colors active:scale-98"
-                    title="Load open-source sample movies"
-                  >
-                    <Sparkles className="w-3.5 h-3.5 text-cyan-400" />
-                    <span className="hidden sm:inline">Samples</span>
-                  </button>
                 </div>
 
                 {/* Search Bar */}
@@ -334,7 +321,7 @@ export const PlaylistPanel: React.FC<PlaylistPanelProps> = ({
                       </div>
                       <h4 className="text-sm font-semibold text-white">Playlist is Empty</h4>
                       <p className="text-xs text-gray-400 mt-1 max-w-xs leading-relaxed">
-                        Add local movie files or load sample open movies to start watching.
+                        Add local video files to start watching.
                       </p>
                       <div className="mt-4 flex flex-col gap-2 w-full max-w-xs">
                         <button
@@ -344,14 +331,6 @@ export const PlaylistPanel: React.FC<PlaylistPanelProps> = ({
                         >
                           <FolderPlus className="w-4 h-4" />
                           Browse Local Videos
-                        </button>
-                        <button
-                          type="button"
-                          onClick={onAddSampleVideos}
-                          className="px-4 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-white text-xs font-medium transition-colors flex items-center justify-center gap-2"
-                        >
-                          <Sparkles className="w-4 h-4 text-cyan-400" />
-                          Load 4 Sample Movies
                         </button>
                       </div>
                     </div>

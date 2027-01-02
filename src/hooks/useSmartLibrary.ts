@@ -457,11 +457,6 @@ export function useSmartLibrary(settings: LibrarySettings) {
     });
   }, []);
 
-  const seedSamples = useCallback(async () => {
-    await libraryStore.seedSampleMovies();
-    await refresh();
-  }, [refresh]);
-
   return useMemo(
     () => ({
       videos: metadata.videos,
@@ -493,8 +488,7 @@ export function useSmartLibrary(settings: LibrarySettings) {
       deletePlaylist,
       addToPlaylist,
       removeFromPlaylist,
-      reorderPlaylist,
-      seedSamples
+      reorderPlaylist
     }),
     [
       metadata,
@@ -523,8 +517,7 @@ export function useSmartLibrary(settings: LibrarySettings) {
       deletePlaylist,
       addToPlaylist,
       removeFromPlaylist,
-      reorderPlaylist,
-      seedSamples
+      reorderPlaylist
     ]
   );
 }

@@ -122,8 +122,28 @@ export class LibraryDatabaseService {
   }
 
   private runMigrations(): void {
+    let changed = false;
     if (this.db.schemaVersion < CURRENT_SCHEMA_VERSION) {
       this.db.schemaVersion = CURRENT_SCHEMA_VERSION;
+      changed = true;
+    }
+
+    const removedSampleIds = new Set(
+      this.db.videos.filter((v) => v.isSample).map((v) => v.id)
+    );
+    if (removedSampleIds.size > 0) {
+      this.db.videos = this.db.videos.filter((v) => !removedSampleIds.has(v.id));
+      this.db.playbackHistory = this.db.playbackHistory.filter(
+        (h) => !removedSampleIds.has(h.videoId)
+      );
+      this.db.playlistVideos = this.db.playlistVideos.filter(
+        (pv) => !removedSampleIds.has(pv.videoId)
+      );
+      changed = true;
+    }
+
+    if (changed) {
+      this.saveSyncAtomic();
     }
   }
 

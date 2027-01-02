@@ -22,7 +22,6 @@ import {
   X,
   PanelLeftClose,
   PanelLeftOpen,
-  Sparkles,
   Trash2,
   Folder,
   Keyboard
@@ -94,7 +93,6 @@ interface SmartLibraryViewProps {
   onAddToPlaylist: (playlistId: string, videoIds: string[]) => Promise<unknown>;
   onRemoveFromPlaylist: (playlistId: string, videoId: string) => Promise<void>;
   onReorderPlaylist: (playlistId: string, orderedVideoIds: string[]) => Promise<void>;
-  onSeedSamples: () => Promise<void>;
   onOpenSettings: () => void;
   onOpenShortcuts: () => void;
 }
@@ -149,7 +147,6 @@ export const SmartLibraryView: React.FC<SmartLibraryViewProps> = ({
   onAddToPlaylist,
   onRemoveFromPlaylist,
   onReorderPlaylist,
-  onSeedSamples,
   onOpenSettings,
   onOpenShortcuts
 }) => {
@@ -693,7 +690,7 @@ export const SmartLibraryView: React.FC<SmartLibraryViewProps> = ({
               <div className="space-y-1 max-w-md">
                 <h2 className="text-xl font-bold text-white">Your Smart Media Library is Empty</h2>
                 <p className="text-xs text-gray-400 leading-relaxed">
-                  Drop local video files anywhere in this window, add a folder to index recursively, or explore with open-source sample movies.
+                  Drop local video files anywhere in this window or add a folder to index your media library.
                 </p>
               </div>
               <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
@@ -704,14 +701,6 @@ export const SmartLibraryView: React.FC<SmartLibraryViewProps> = ({
                 >
                   <FolderOpen className="w-4 h-4" />
                   Add Local Videos
-                </button>
-                <button
-                  type="button"
-                  onClick={onSeedSamples}
-                  className="px-4 py-2.5 rounded-xl bg-white/10 hover:bg-white/15 text-white text-xs font-semibold flex items-center gap-2"
-                >
-                  <Sparkles className="w-4 h-4 text-cyan-400" />
-                  Load Sample Movies
                 </button>
               </div>
             </div>

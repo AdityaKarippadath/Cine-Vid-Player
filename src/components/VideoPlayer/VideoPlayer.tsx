@@ -2,7 +2,6 @@ import React, { useRef, useState, useEffect, useCallback, useMemo } from 'react'
 import {
   AlertTriangle,
   FolderOpen,
-  Sparkles,
   Loader2,
   RefreshCw,
   Zap,
@@ -82,7 +81,6 @@ interface VideoPlayerProps {
   onNextVideo: () => void;
   onPrevVideo: () => void;
   onAddLocalFiles: (files: FileList) => void;
-  onAddSampleVideos: () => void;
   onSelectSubtitleTrack: (trackId: string | null) => void;
   onAddCustomSubtitleTrack: (track: SubtitleTrack) => void;
   onSetEmbeddedSubtitleTracks?: (videoId: string, tracks: SubtitleTrack[]) => void;
@@ -121,7 +119,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   onNextVideo,
   onPrevVideo,
   onAddLocalFiles,
-  onAddSampleVideos,
   onSelectSubtitleTrack,
   onAddCustomSubtitleTrack,
   onSetEmbeddedSubtitleTracks,
@@ -1274,20 +1271,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               <FolderOpen className="w-4 h-4" />
               <span>Library</span>
             </button>
-            {!inElectron && (
-              <button
-                type="button"
-                onClick={() => {
-                  setError(null);
-                  setPipelineError(null);
-                  onAddSampleVideos();
-                }}
-                className="px-4 py-2.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-black text-xs font-bold transition-colors flex items-center gap-2 cursor-pointer"
-              >
-                <Sparkles className="w-4 h-4" />
-                <span>Load Sample Movies</span>
-              </button>
-            )}
           </div>
         </div>
       )}

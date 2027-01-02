@@ -8,7 +8,6 @@ import {
   PlaylistVideoJoinRecord
 } from '../shared/types';
 import { PlaylistItem } from '../types';
-import { SAMPLE_VIDEOS } from '../utils/sampleMedia';
 import {
   extractTitleAndYear,
   getBuiltInSmartPlaylists,
@@ -25,7 +24,6 @@ import {
 } from '../utils/playbackTracking';
 
 const WEB_DB_KEY = 'cine_smart_library_db_v1';
-const WEB_SEEDED_KEY = 'cine_smart_library_seeded_v1';
 const SCHEMA_VERSION = 1;
 
 function createEmptySnapshot(): LibraryDatabaseSnapshot {
@@ -83,10 +81,8 @@ export function playlistItemToLibraryVideo(item: PlaylistItem): LibraryVideoReco
  */
 export function libraryVideoToPlaylistItem(
   video: LibraryVideoRecord,
-  existingOriginalFiles?: Map<string, File>,
-  existingSamples?: PlaylistItem[]
+  existingOriginalFiles?: Map<string, File>
 ): PlaylistItem {
-  const sampleMatch = existingSamples?.find((s) => s.id === video.id || s.url === video.mediaUrl);
   const originalFile = existingOriginalFiles?.get(video.id);
 
   const isLocalPath =
@@ -99,29 +95,22 @@ export function libraryVideoToPlaylistItem(
     url: video.mediaUrl,
     filePath: isLocalPath ? video.filePath : undefined,
     originalFile,
-    duration: video.duration || sampleMatch?.duration,
+    duration: video.duration || undefined,
     dateAdded: video.dateAdded,
-    posterUrl: getPreferredArtwork(video) || sampleMatch?.posterUrl || undefined,
+    posterUrl: getPreferredArtwork(video) || undefined,
     isSample: video.isSample,
     metadata: {
       filename: video.fileName,
-      resolution: video.width && video.height ? `${video.width} × ${video.height}` : sampleMatch?.metadata?.resolution,
+      resolution: video.width && video.height ? `${video.width} × ${video.height}` : undefined,
       duration: video.duration,
       fileSize: video.fileSize,
-      videoType: sampleMatch?.metadata?.videoType || `video/${video.containerFormat.toLowerCase()}`,
+      videoType: `video/${video.containerFormat.toLowerCase()}`,
       framerate: video.frameRate,
       codec: video.videoCodec
     },
-    subtitleTracks: sampleMatch?.subtitleTracks || [],
-    selectedSubtitleTrackId: sampleMatch?.selectedSubtitleTrackId || null
+    subtitleTracks: [],
+    selectedSubtitleTrackId: null
   };
-}
-
-function buildSeededSampleRecords(): LibraryVideoRecord[] {
-  return SAMPLE_VIDEOS.map((s) => ({
-    ...playlistItemToLibraryVideo(s),
-    metadataSource: 'local'
-  }));
 }
 
 function loadWebDb(): LibraryDatabaseSnapshot {
@@ -136,25 +125,38 @@ function loadWebDb(): LibraryDatabaseSnapshot {
       const customPlaylists = (Array.isArray(parsed.playlists) ? parsed.playlists : []).filter(
         (p) => p.playlistType !== 'smart-builtin'
       );
-      return {
+      const rawVideos = Array.isArray(parsed.videos) ? parsed.videos : [];
+      const removedSampleIds = new Set(
+        rawVideos.filter((v) => v.isSample).map((v) => v.id)
+      );
+      const videos = removedSampleIds.size > 0
+        ? rawVideos.filter((v) => !removedSampleIds.has(v.id))
+        : rawVideos;
+      const rawHistory = Array.isArray(parsed.playbackHistory) ? parsed.playbackHistory : [];
+      const playbackHistory = removedSampleIds.size > 0
+        ? rawHistory.filter((h) => !removedSampleIds.has(h.videoId))
+        : rawHistory;
+      const rawPlaylistVideos = Array.isArray(parsed.playlistVideos) ? parsed.playlistVideos : [];
+      const playlistVideos = removedSampleIds.size > 0
+        ? rawPlaylistVideos.filter((pv) => !removedSampleIds.has(pv.videoId))
+        : rawPlaylistVideos;
+
+      const snapshot: LibraryDatabaseSnapshot = {
         schemaVersion: SCHEMA_VERSION,
-        videos: Array.isArray(parsed.videos) ? parsed.videos : [],
-        playbackHistory: Array.isArray(parsed.playbackHistory) ? parsed.playbackHistory : [],
+        videos,
+        playbackHistory,
         folders: Array.isArray(parsed.folders) ? parsed.folders : [],
         playlists: [...builtIns, ...customPlaylists],
-        playlistVideos: Array.isArray(parsed.playlistVideos) ? parsed.playlistVideos : []
+        playlistVideos
       };
+
+      if (removedSampleIds.size > 0) {
+        saveWebDb(snapshot);
+      }
+      return snapshot;
     }
 
-    // First run in web preview: seed open-source sample catalog for rich initial experience
-    const alreadySeeded = window.localStorage.getItem(WEB_SEEDED_KEY);
-    const snapshot = createEmptySnapshot();
-    if (!alreadySeeded) {
-      snapshot.videos = buildSeededSampleRecords();
-      window.localStorage.setItem(WEB_SEEDED_KEY, '1');
-      saveWebDb(snapshot);
-    }
-    return snapshot;
+    return createEmptySnapshot();
   } catch {
     return createEmptySnapshot();
   }
@@ -182,18 +184,7 @@ function saveWebDb(snapshot: LibraryDatabaseSnapshot): void {
 export const libraryStore = {
   async getSnapshot(): Promise<LibraryDatabaseSnapshot> {
     if (isElectron() && window.electronAPI?.getLibrarySnapshot) {
-      const snap = await window.electronAPI.getLibrarySnapshot();
-      // If completely empty on first launch, seed sample open-source movies once
-      if (snap.videos.length === 0 && snap.folders.length === 0) {
-        const seeded = await window.electronAPI.getStoreValue<boolean>('librarySampleSeeded', false);
-        if (!seeded) {
-          await window.electronAPI.setStoreValue('librarySampleSeeded', true);
-          const seedRecords = buildSeededSampleRecords();
-          await window.electronAPI.upsertLibraryVideos(seedRecords);
-          return window.electronAPI.getLibrarySnapshot();
-        }
-      }
-      return snap;
+      return window.electronAPI.getLibrarySnapshot();
     }
     return loadWebDb();
   },
@@ -480,11 +471,5 @@ export const libraryStore = {
       return window.electronAPI.revealInFolder(filePath);
     }
     return false;
-  },
-
-  async seedSampleMovies(): Promise<LibraryVideoRecord[]> {
-    const records = buildSeededSampleRecords();
-    await libraryStore.upsertVideos(records);
-    return records;
   }
 };

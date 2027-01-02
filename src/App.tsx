@@ -12,7 +12,6 @@ import {
   LibrarySettings,
   LibraryVideoRecord
 } from './shared/types';
-import { SAMPLE_VIDEOS } from './utils/sampleMedia';
 import { parseSRT } from './utils/srtParser';
 import { parseVTT } from './utils/vttParser';
 import { parseASS } from './utils/assParser';
@@ -76,9 +75,7 @@ const DEFAULT_SUBTITLE_SETTINGS: SubtitleSettings = {
   syncOffset: 0
 };
 
-const INITIAL_BOOKMARKS: VideoBookmark[] = SAMPLE_VIDEOS.flatMap(
-  (video) => video.bookmarks || []
-);
+const INITIAL_BOOKMARKS: VideoBookmark[] = [];
 
 export default function App() {
   // Persistence for player, subtitle, and smart library settings
@@ -106,7 +103,7 @@ export default function App() {
   const originalFilesRef = useRef<Map<string, File>>(new Map());
 
   // Playlist & Active Media State
-  const [playlist, setPlaylist] = useState<PlaylistItem[]>(SAMPLE_VIDEOS);
+  const [playlist, setPlaylist] = useState<PlaylistItem[]>([]);
   const [isQueueShuffled, setIsQueueShuffled] = useState(false);
   const [currentVideo, setCurrentVideo] = useState<PlaylistItem | null>(null);
   const [startAtZero, setStartAtZero] = useState(false);
@@ -372,7 +369,7 @@ export default function App() {
 
       if (queue && queue.length > 0) {
         let items = queue.map((v) =>
-          libraryVideoToPlaylistItem(v, originalFilesRef.current, SAMPLE_VIDEOS)
+          libraryVideoToPlaylistItem(v, originalFilesRef.current)
         );
         if (shuffle) {
           const rest = items.filter((i) => i.id !== video.id);
@@ -391,7 +388,7 @@ export default function App() {
         return;
       }
 
-      const item = libraryVideoToPlaylistItem(video, originalFilesRef.current, SAMPLE_VIDEOS);
+      const item = libraryVideoToPlaylistItem(video, originalFilesRef.current);
       setPlaylist((prev) => {
         if (prev.some((p) => p.id === item.id)) {
           return prev.map((p) => (p.id === item.id ? item : p));
@@ -463,19 +460,6 @@ export default function App() {
       return next;
     });
   }, []);
-
-  const handleAddSampleVideos = useCallback(async () => {
-    await library.seedSamples();
-    setPlaylist((prev) => {
-      const existingIds = new Set(prev.map((i) => i.id));
-      const newSamples = SAMPLE_VIDEOS.filter((s) => !existingIds.has(s.id));
-      return [...prev, ...newSamples];
-    });
-    if (!currentVideo && SAMPLE_VIDEOS.length > 0) {
-      setCurrentVideo(SAMPLE_VIDEOS[0]);
-    }
-    showToast('Loaded open-source sample movies');
-  }, [currentVideo, library, showToast]);
 
   const handleClearPlaylist = useCallback(() => {
     setPlaylist([]);
@@ -801,7 +785,6 @@ export default function App() {
           }}
           onRemoveFromPlaylist={library.removeFromPlaylist}
           onReorderPlaylist={library.reorderPlaylist}
-          onSeedSamples={handleAddSampleVideos}
           onOpenSettings={() => openSettings()}
           onOpenShortcuts={() => setIsShortcutsOpen(true)}
         />
@@ -820,7 +803,6 @@ export default function App() {
           onNextVideo={handleNextVideo}
           onPrevVideo={handlePrevVideo}
           onAddLocalFiles={handleOpenLocalFiles}
-          onAddSampleVideos={handleAddSampleVideos}
           onSelectSubtitleTrack={handleSelectSubtitleTrack}
           onAddCustomSubtitleTrack={handleAddCustomSubtitleTrack}
           onSetEmbeddedSubtitleTracks={handleSetEmbeddedSubtitleTracks}
@@ -875,7 +857,6 @@ export default function App() {
         onReorderPlaylist={handleReorderPlaylist}
         onAddLocalFiles={handleOpenLocalFiles}
         onAddPlaylistItems={handleAddNativePlaylistItems}
-        onAddSampleVideos={handleAddSampleVideos}
         onClearPlaylist={handleClearPlaylist}
         onAddBookmark={handleAddBookmark}
         onUpdateBookmark={handleUpdateBookmark}
