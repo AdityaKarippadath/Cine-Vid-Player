@@ -112,6 +112,16 @@ export default function App() {
   const [startAtZero, setStartAtZero] = useState(false);
   const [currentPlaybackTime, setCurrentPlaybackTime] = useState<number>(0);
   const [currentPlaybackDuration, setCurrentPlaybackDuration] = useState<number>(0);
+  const currentPlaybackTimeRef = useRef<number>(0);
+  const currentPlaybackDurationRef = useRef<number>(0);
+  const lastLegacyHistorySyncRef = useRef<{ videoId: string | null; time: number; wallTime: number; completed: boolean }>({
+    videoId: null,
+    time: 0,
+    wallTime: 0,
+    completed: false
+  });
+  const libraryRef = useRef(library);
+  libraryRef.current = library;
   const seekToVideoRef = useRef<((time: number) => void) | null>(null);
 
   // Bookmarks State & Persistence
@@ -152,8 +162,9 @@ export default function App() {
   const handleAddBookmark = useCallback(
     (label?: string, color?: string, time?: number) => {
       if (!currentVideo) return;
-      const targetTime = time !== undefined ? Math.max(0, time) : Math.max(0, currentPlaybackTime);
-      const formattedTime = formatTime(targetTime, currentPlaybackDuration >= 3600);
+      const targetTime =
+        time !== undefined ? Math.max(0, time) : Math.max(0, currentPlaybackTimeRef.current);
+      const formattedTime = formatTime(targetTime, currentPlaybackDurationRef.current >= 3600);
       const newBm: VideoBookmark = {
         id: generateId(),
         videoId: currentVideo.id,
@@ -177,7 +188,7 @@ export default function App() {
       });
       showToast(`Saved bookmark: "${newBm.label}"`);
     },
-    [currentVideo, currentPlaybackTime, currentPlaybackDuration, setBookmarks, showToast]
+    [currentVideo, setBookmarks, showToast]
   );
 
   const handleUpdateBookmark = useCallback(
@@ -550,7 +561,8 @@ export default function App() {
 
   const handleReportVideoMetadata = useCallback(
     (videoId: string, meta: { duration: number; width: number; height: number }) => {
-      const target = library.videos.find((v) => v.id === videoId);
+      const lib = libraryRef.current;
+      const target = lib.videos.find((v) => v.id === videoId);
       if (!target) return;
       const updates: Partial<LibraryVideoRecord> = {};
       if (meta.duration > 0 && Math.abs((target.duration || 0) - meta.duration) > 1) {
@@ -559,11 +571,40 @@ export default function App() {
       if (meta.width > 0 && target.width !== meta.width) updates.width = meta.width;
       if (meta.height > 0 && target.height !== meta.height) updates.height = meta.height;
       if (Object.keys(updates).length > 0) {
-        library.updateVideo(videoId, updates);
+        void lib.updateVideo(videoId, updates);
       }
     },
-    [library]
+    []
   );
+
+  const handleVideoTimeUpdate = useCallback((t: number, d: number) => {
+    currentPlaybackTimeRef.current = t;
+    currentPlaybackDurationRef.current = d;
+    const roundedTime = Math.floor(t);
+    const roundedDuration = Math.floor(d);
+    setCurrentPlaybackTime((prev) => (prev === roundedTime ? prev : roundedTime));
+    setCurrentPlaybackDuration((prev) => (prev === roundedDuration ? prev : roundedDuration));
+  }, []);
+
+  const handleRegisterSeek = useCallback((seekFn: (time: number) => void) => {
+    seekToVideoRef.current = seekFn;
+  }, []);
+
+  const handleBackToLibrary = useCallback(() => {
+    setCurrentVideo(null);
+  }, []);
+
+  const handleToggleEqualizer = useCallback(() => {
+    setIsEqualizerOpen((prev) => !prev);
+  }, []);
+
+  const handleToggleShortcuts = useCallback(() => {
+    setIsShortcutsOpen((prev) => !prev);
+  }, []);
+
+  const handleToggleSettings = useCallback(() => {
+    openSettings();
+  }, [openSettings]);
 
   // Electron native file-open & menu events
   useEffect(() => {
@@ -582,7 +623,7 @@ export default function App() {
       }
 
       if (newItems.length > 0) {
-        await library.upsertVideos(newItems.map(playlistItemToLibraryVideo));
+        await libraryRef.current.upsertVideos(newItems.map(playlistItemToLibraryVideo));
         setPlaylist((prev) => [...newItems, ...prev]);
         setCurrentVideo(newItems[0]);
         showToast(`Opened: ${newItems[0].title}`);
@@ -599,7 +640,7 @@ export default function App() {
         case 'open-folder': {
           const res = await openNativeFolder();
           if (res.folder?.path) {
-            await library.addFolder(res.folder.path, res.folder.name);
+            await libraryRef.current.addFolder(res.folder.path, res.folder.name);
           } else if (res.items.length > 0) {
             handleAddNativePlaylistItems(res.items);
           }
@@ -644,18 +685,30 @@ export default function App() {
     handlePrevVideo,
     handleOpenPlaylistPanel,
     handleOpenBookmarksPanel,
-    library,
     openSettings,
     showToast
   ]);
 
-  // Keep legacy watch history sync in Electron store
+  // Keep legacy watch history sync in Electron store (throttled to ~5s / completion / video switch)
   useEffect(() => {
-    if (currentVideo && currentPlaybackTime > 0 && isElectron()) {
-      const isCompleted =
-        currentPlaybackDuration > 0 &&
-        currentPlaybackTime / currentPlaybackDuration >=
-          librarySettings.completionThresholdPercent / 100;
+    if (!currentVideo || currentPlaybackTime <= 0 || !isElectron()) return;
+    const isCompleted =
+      currentPlaybackDuration > 0 &&
+      currentPlaybackTime / currentPlaybackDuration >=
+        librarySettings.completionThresholdPercent / 100;
+    const last = lastLegacyHistorySyncRef.current;
+    const now = Date.now();
+    const sameVideo = last.videoId === currentVideo.id;
+    const completionChanged = last.completed !== isCompleted;
+    const enoughTimeElapsed = now - last.wallTime >= 5000 && Math.abs(currentPlaybackTime - last.time) >= 1;
+
+    if (!sameVideo || completionChanged || enoughTimeElapsed) {
+      lastLegacyHistorySyncRef.current = {
+        videoId: currentVideo.id,
+        time: currentPlaybackTime,
+        wallTime: now,
+        completed: isCompleted
+      };
       recordWatchHistory({
         filePath: currentVideo.originalFile?.name || currentVideo.url,
         title: currentVideo.title,
@@ -762,7 +815,7 @@ export default function App() {
           savedPlayback={activeSavedPlayback}
           startAtZero={startAtZero}
           bookmarks={bookmarks}
-          onBackToLibrary={() => setCurrentVideo(null)}
+          onBackToLibrary={handleBackToLibrary}
           onSelectVideo={handleSelectVideo}
           onNextVideo={handleNextVideo}
           onPrevVideo={handlePrevVideo}
@@ -789,21 +842,14 @@ export default function App() {
               seekToVideoRef.current(bm.timestamp);
             }
           }}
-          onToggleSettings={() => openSettings()}
-          onToggleEqualizer={() => setIsEqualizerOpen(!isEqualizerOpen)}
-          onToggleShortcuts={() => setIsShortcutsOpen(!isShortcutsOpen)}
+          onToggleSettings={handleToggleSettings}
+          onToggleEqualizer={handleToggleEqualizer}
+          onToggleShortcuts={handleToggleShortcuts}
           onShowToast={showToast}
-          onTimeUpdate={(t, d) => {
-            setCurrentPlaybackTime(t);
-            setCurrentPlaybackDuration(d);
-          }}
-          onSavePlaybackProgress={(rec) => {
-            library.savePlayback(rec);
-          }}
+          onTimeUpdate={handleVideoTimeUpdate}
+          onSavePlaybackProgress={library.savePlayback}
           onReportVideoMetadata={handleReportVideoMetadata}
-          onRegisterSeek={(seekFn) => {
-            seekToVideoRef.current = seekFn;
-          }}
+          onRegisterSeek={handleRegisterSeek}
         />
       )}
 

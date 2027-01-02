@@ -13,53 +13,111 @@ import { libraryStore } from '../services/libraryStore';
 import { posterQueue, PosterExtractionResult } from '../services/posterGenerator';
 import { isElectron } from '../services/electronService';
 import { getBuiltInSmartPlaylists } from '../utils/smartPlaylists';
+import {
+  PlaybackSaveCoordinator,
+  SavePlaybackOptions,
+  applyPlaybackToVideos,
+  upsertPlaybackHistoryRecord
+} from '../utils/playbackTracking';
 
-const EMPTY_SNAPSHOT: LibraryDatabaseSnapshot = {
+type LibraryMetadataState = Omit<LibraryDatabaseSnapshot, 'playbackHistory'>;
+
+const EMPTY_METADATA: LibraryMetadataState = {
   schemaVersion: 1,
   videos: [],
-  playbackHistory: [],
   folders: [],
   playlists: getBuiltInSmartPlaylists(),
   playlistVideos: []
 };
 
 export function useSmartLibrary(settings: LibrarySettings) {
-  const [snapshot, setSnapshot] = useState<LibraryDatabaseSnapshot>(EMPTY_SNAPSHOT);
+  // Keep frequently changing playbackHistory separate from library metadata
+  const [metadata, setMetadata] = useState<LibraryMetadataState>(EMPTY_METADATA);
+  const [playbackHistory, setPlaybackHistory] = useState<PlaybackHistoryRecord[]>([]);
   const [scanProgress, setScanProgress] = useState<LibraryScanProgress | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
+  const mountedRef = useRef(true);
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
+  const videosRef = useRef<LibraryVideoRecord[]>(metadata.videos);
+  videosRef.current = metadata.videos;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  // Per-video save coordinator: deduplicates unchanged writes, serializes concurrent saves,
+  // drops stale async responses, and prevents unhandled promise rejections.
+  const saveCoordinatorRef = useRef<PlaybackSaveCoordinator | null>(null);
+  if (!saveCoordinatorRef.current) {
+    saveCoordinatorRef.current = new PlaybackSaveCoordinator({
+      persist: (record) => libraryStore.savePlayback(record),
+      onCommitted: (saved) => {
+        if (!mountedRef.current) return;
+        setPlaybackHistory((prev) => upsertPlaybackHistoryRecord(prev, saved));
+        setMetadata((prev) => {
+          const nextVideos = applyPlaybackToVideos(
+            prev.videos,
+            saved,
+            settingsRef.current.autoMarkWatched
+          );
+          if (nextVideos === prev.videos) return prev;
+          return { ...prev, videos: nextVideos };
+        });
+      },
+      onError: (err) => {
+        if (!mountedRef.current) return;
+        const message = err instanceof Error ? err.message : 'Failed to save playback progress';
+        setError(message);
+      }
+    });
+  }
 
   const refresh = useCallback(async () => {
     try {
       const next = await libraryStore.getSnapshot();
-      setSnapshot(next);
+      if (!mountedRef.current) return;
+      saveCoordinatorRef.current?.seed(next.playbackHistory);
+      setMetadata({
+        schemaVersion: next.schemaVersion,
+        videos: next.videos,
+        folders: next.folders,
+        playlists: next.playlists,
+        playlistVideos: next.playlistVideos
+      });
+      setPlaybackHistory(next.playbackHistory);
       setError(null);
     } catch (err) {
+      if (!mountedRef.current) return;
       const message = err instanceof Error ? err.message : 'Failed to load media library';
       setError(message);
     } finally {
-      setIsLoading(false);
+      if (mountedRef.current) {
+        setIsLoading(false);
+      }
     }
   }, []);
 
   // Initial load & Electron IPC subscriptions
   useEffect(() => {
-    refresh();
+    void refresh();
 
     if (!isElectron() || !window.electronAPI) return;
 
     const unsubProgress = window.electronAPI.onLibraryScanProgress?.((progress) => {
       setScanProgress(progress);
       if (progress.completed || progress.canceled) {
-        refresh();
+        void refresh();
       }
     });
 
     const unsubUpdated = window.electronAPI.onLibraryUpdated?.(() => {
-      refresh();
+      void refresh();
     });
 
     return () => {
@@ -89,8 +147,8 @@ export function useSmartLibrary(settings: LibrarySettings) {
 
     if (Object.keys(updates).length > 0) {
       const updated = await libraryStore.updateVideo(result.videoId, updates);
-      if (updated) {
-        setSnapshot((prev) => ({
+      if (updated && mountedRef.current) {
+        setMetadata((prev) => ({
           ...prev,
           videos: prev.videos.map((v) => (v.id === updated.id ? updated : v))
         }));
@@ -106,11 +164,21 @@ export function useSmartLibrary(settings: LibrarySettings) {
     });
   }, [settings.maxConcurrentThumbnailJobs, settings.thumbnailQuality, handlePosterExtracted]);
 
+  // Only enqueue poster jobs when video identity or thumbnail availability changes,
+  // never when routine metadata like lastPlayed updates.
+  const posterQueueKey = useMemo(
+    () =>
+      metadata.videos
+        .map((v) => `${v.id}:${v.thumbnailPath ? '1' : '0'}:${v.thumbnailError ? 'e' : '0'}`)
+        .join('|'),
+    [metadata.videos]
+  );
+
   useEffect(() => {
-    if (snapshot.videos.length > 0) {
-      posterQueue.enqueue(snapshot.videos);
+    if (videosRef.current.length > 0) {
+      posterQueue.enqueue(videosRef.current);
     }
-  }, [snapshot.videos]);
+  }, [posterQueueKey]);
 
   // Periodic auto-scan in Electron desktop mode
   useEffect(() => {
@@ -125,13 +193,13 @@ export function useSmartLibrary(settings: LibrarySettings) {
   // Secondary fast lookup map for playback history
   const historyMap = useMemo(() => {
     const map = new Map<string, PlaybackHistoryRecord>();
-    for (const h of snapshot.playbackHistory) {
+    for (const h of playbackHistory) {
       map.set(h.videoId, h);
     }
     return map;
-  }, [snapshot.playbackHistory]);
+  }, [playbackHistory]);
 
-  // CRUD actions
+  // CRUD actions (stable callbacks)
   const upsertVideos = useCallback(
     async (videos: LibraryVideoRecord[]) => {
       if (videos.length === 0) return;
@@ -144,44 +212,49 @@ export function useSmartLibrary(settings: LibrarySettings) {
   const updateVideo = useCallback(
     async (videoId: string, updates: Partial<LibraryVideoRecord>) => {
       const updated = await libraryStore.updateVideo(videoId, updates);
-      if (updated) {
-        setSnapshot((prev) => ({
-          ...prev,
-          videos: prev.videos.map((v) => (v.id === videoId ? updated : v)),
-          playbackHistory:
-            typeof updates.isWatched === 'boolean'
-              ? (() => {
-                  const exists = prev.playbackHistory.some((h) => h.videoId === videoId);
-                  if (!exists && updates.isWatched) {
-                    return [
-                      ...prev.playbackHistory,
-                      {
-                        id: `ph_${videoId}`,
-                        videoId,
-                        playbackPosition: updated.duration || 0,
-                        duration: updated.duration || 0,
-                        watchedSeconds: updated.duration || 0,
-                        completionStatus: 'completed',
-                        lastUpdated: Date.now()
-                      }
-                    ];
+      if (updated && mountedRef.current) {
+        setMetadata((prev) => {
+          const idx = prev.videos.findIndex((v) => v.id === videoId);
+          if (idx === -1) return prev;
+          const nextVideos = prev.videos.slice();
+          nextVideos[idx] = updated;
+          return { ...prev, videos: nextVideos };
+        });
+
+        if (typeof updates.isWatched === 'boolean') {
+          const now = Date.now();
+          setPlaybackHistory((prev) => {
+            const exists = prev.some((h) => h.videoId === videoId);
+            if (!exists && updates.isWatched) {
+              const rec: PlaybackHistoryRecord = {
+                id: `ph_${videoId}`,
+                videoId,
+                playbackPosition: updated.duration || 0,
+                duration: updated.duration || 0,
+                watchedSeconds: updated.duration || 0,
+                completionStatus: 'completed',
+                lastUpdated: now
+              };
+              saveCoordinatorRef.current?.seed([...prev, rec]);
+              return [...prev, rec];
+            }
+            const next = prev.map((h) =>
+              h.videoId === videoId
+                ? {
+                    ...h,
+                    completionStatus: (updates.isWatched
+                      ? 'completed'
+                      : h.playbackPosition >= 5
+                        ? 'in-progress'
+                        : 'unwatched') as PlaybackHistoryRecord['completionStatus'],
+                    lastUpdated: now
                   }
-                  return prev.playbackHistory.map((h) =>
-                    h.videoId === videoId
-                      ? {
-                          ...h,
-                          completionStatus: updates.isWatched
-                            ? 'completed'
-                            : h.playbackPosition >= 5
-                              ? 'in-progress'
-                              : 'unwatched',
-                          lastUpdated: Date.now()
-                        }
-                      : h
-                  );
-                })()
-              : prev.playbackHistory
-        }));
+                : h
+            );
+            saveCoordinatorRef.current?.seed(next);
+            return next;
+          });
+        }
       }
       return updated;
     },
@@ -190,21 +263,23 @@ export function useSmartLibrary(settings: LibrarySettings) {
 
   const deleteVideo = useCallback(async (videoId: string) => {
     await libraryStore.deleteVideo(videoId);
-    setSnapshot((prev) => ({
+    saveCoordinatorRef.current?.forget(videoId);
+    if (!mountedRef.current) return;
+    setMetadata((prev) => ({
       ...prev,
       videos: prev.videos.filter((v) => v.id !== videoId),
-      playbackHistory: prev.playbackHistory.filter((h) => h.videoId !== videoId),
       playlistVideos: prev.playlistVideos.filter((pv) => pv.videoId !== videoId)
     }));
+    setPlaybackHistory((prev) => prev.filter((h) => h.videoId !== videoId));
   }, []);
 
   const toggleFavorite = useCallback(
     async (videoId: string) => {
-      const target = snapshot.videos.find((v) => v.id === videoId);
+      const target = videosRef.current.find((v) => v.id === videoId);
       if (!target) return;
       await updateVideo(videoId, { isFavorite: !target.isFavorite });
     },
-    [snapshot.videos, updateVideo]
+    [updateVideo]
   );
 
   const setWatched = useCallback(
@@ -214,49 +289,42 @@ export function useSmartLibrary(settings: LibrarySettings) {
     [updateVideo]
   );
 
-  const savePlayback = useCallback(async (record: PlaybackHistoryRecord) => {
-    const saved = await libraryStore.savePlayback(record);
-    if (!saved) return;
-    setSnapshot((prev) => {
-      const exists = prev.playbackHistory.some((h) => h.videoId === saved.videoId);
-      const nextHistory = exists
-        ? prev.playbackHistory.map((h) => (h.videoId === saved.videoId ? saved : h))
-        : [...prev.playbackHistory, saved];
-      const nextVideos = prev.videos.map((v) =>
-        v.id === saved.videoId
-          ? {
-              ...v,
-              lastPlayed: saved.lastUpdated,
-              duration: saved.duration > 0 ? saved.duration : v.duration,
-              isWatched:
-                saved.completionStatus === 'completed' && settingsRef.current.autoMarkWatched
-                  ? true
-                  : v.isWatched
-            }
-          : v
-      );
-      return {
-        ...prev,
-        playbackHistory: nextHistory,
-        videos: nextVideos
-      };
-    });
-  }, []);
+  const savePlayback = useCallback(
+    async (record: PlaybackHistoryRecord, options?: SavePlaybackOptions): Promise<void> => {
+      const coordinator = saveCoordinatorRef.current;
+      if (!coordinator) return;
+      await coordinator.save(record, options);
+    },
+    []
+  );
 
   const deletePlayback = useCallback(async (videoId: string) => {
-    await libraryStore.deletePlayback(videoId);
-    setSnapshot((prev) => ({
-      ...prev,
-      playbackHistory: prev.playbackHistory.filter((h) => h.videoId !== videoId)
-    }));
+    try {
+      await libraryStore.deletePlayback(videoId);
+      saveCoordinatorRef.current?.forget(videoId);
+      if (!mountedRef.current) return;
+      setPlaybackHistory((prev) => {
+        const next = prev.filter((h) => h.videoId !== videoId);
+        return next.length === prev.length ? prev : next;
+      });
+    } catch (err) {
+      if (mountedRef.current) {
+        setError(err instanceof Error ? err.message : 'Failed to remove playback entry');
+      }
+    }
   }, []);
 
   const clearPlayback = useCallback(async () => {
-    await libraryStore.clearPlayback();
-    setSnapshot((prev) => ({
-      ...prev,
-      playbackHistory: []
-    }));
+    try {
+      await libraryStore.clearPlayback();
+      saveCoordinatorRef.current?.clear();
+      if (!mountedRef.current) return;
+      setPlaybackHistory((prev) => (prev.length === 0 ? prev : []));
+    } catch (err) {
+      if (mountedRef.current) {
+        setError(err instanceof Error ? err.message : 'Failed to clear playback history');
+      }
+    }
   }, []);
 
   const addFolder = useCallback(
@@ -279,7 +347,7 @@ export function useSmartLibrary(settings: LibrarySettings) {
   const scanFolder = useCallback(
     async (folderId: string) => {
       const progress = await libraryStore.scanFolder(folderId);
-      if (progress) setScanProgress(progress);
+      if (progress && mountedRef.current) setScanProgress(progress);
       await refresh();
     },
     [refresh]
@@ -301,10 +369,12 @@ export function useSmartLibrary(settings: LibrarySettings) {
   const createPlaylist = useCallback(
     async (playlist: Omit<LibraryPlaylistRecord, 'id' | 'dateCreated' | 'dateUpdated'>) => {
       const created = await libraryStore.createPlaylist(playlist);
-      setSnapshot((prev) => ({
-        ...prev,
-        playlists: [...prev.playlists, created]
-      }));
+      if (mountedRef.current) {
+        setMetadata((prev) => ({
+          ...prev,
+          playlists: [...prev.playlists, created]
+        }));
+      }
       return created;
     },
     []
@@ -316,8 +386,8 @@ export function useSmartLibrary(settings: LibrarySettings) {
       updates: Partial<Pick<LibraryPlaylistRecord, 'name' | 'description' | 'rulesJson'>>
     ) => {
       const updated = await libraryStore.updatePlaylist(playlistId, updates);
-      if (updated) {
-        setSnapshot((prev) => ({
+      if (updated && mountedRef.current) {
+        setMetadata((prev) => ({
           ...prev,
           playlists: prev.playlists.map((p) => (p.id === playlistId ? updated : p))
         }));
@@ -329,18 +399,20 @@ export function useSmartLibrary(settings: LibrarySettings) {
 
   const deletePlaylist = useCallback(async (playlistId: string) => {
     await libraryStore.deletePlaylist(playlistId);
-    setSnapshot((prev) => ({
-      ...prev,
-      playlists: prev.playlists.filter((p) => p.id !== playlistId),
-      playlistVideos: prev.playlistVideos.filter((pv) => pv.playlistId !== playlistId)
-    }));
+    if (mountedRef.current) {
+      setMetadata((prev) => ({
+        ...prev,
+        playlists: prev.playlists.filter((p) => p.id !== playlistId),
+        playlistVideos: prev.playlistVideos.filter((pv) => pv.playlistId !== playlistId)
+      }));
+    }
   }, []);
 
   const addToPlaylist = useCallback(
     async (playlistId: string, videoIds: string[]) => {
       const added = await libraryStore.addToPlaylist(playlistId, videoIds);
-      if (added.length > 0) {
-        setSnapshot((prev) => ({
+      if (added.length > 0 && mountedRef.current) {
+        setMetadata((prev) => ({
           ...prev,
           playlistVideos: [...prev.playlistVideos, ...added]
         }));
@@ -352,17 +424,20 @@ export function useSmartLibrary(settings: LibrarySettings) {
 
   const removeFromPlaylist = useCallback(async (playlistId: string, videoId: string) => {
     await libraryStore.removeFromPlaylist(playlistId, videoId);
-    setSnapshot((prev) => ({
-      ...prev,
-      playlistVideos: prev.playlistVideos.filter(
-        (pv) => !(pv.playlistId === playlistId && pv.videoId === videoId)
-      )
-    }));
+    if (mountedRef.current) {
+      setMetadata((prev) => ({
+        ...prev,
+        playlistVideos: prev.playlistVideos.filter(
+          (pv) => !(pv.playlistId === playlistId && pv.videoId === videoId)
+        )
+      }));
+    }
   }, []);
 
   const reorderPlaylist = useCallback(async (playlistId: string, orderedVideoIds: string[]) => {
     await libraryStore.reorderPlaylist(playlistId, orderedVideoIds);
-    setSnapshot((prev) => {
+    if (!mountedRef.current) return;
+    setMetadata((prev) => {
       const others = prev.playlistVideos.filter((pv) => pv.playlistId !== playlistId);
       const map = new Map<string, PlaylistVideoJoinRecord>(
         prev.playlistVideos
@@ -387,37 +462,69 @@ export function useSmartLibrary(settings: LibrarySettings) {
     await refresh();
   }, [refresh]);
 
-  return {
-    videos: snapshot.videos,
-    playbackHistory: snapshot.playbackHistory,
-    historyMap,
-    folders: snapshot.folders,
-    playlists: snapshot.playlists,
-    playlistVideos: snapshot.playlistVideos,
-    scanProgress,
-    isLoading,
-    error,
-    refresh,
-    upsertVideos,
-    updateVideo,
-    deleteVideo,
-    toggleFavorite,
-    setWatched,
-    savePlayback,
-    deletePlayback,
-    clearPlayback,
-    addFolder,
-    removeFolder,
-    scanFolder,
-    scanAll,
-    cancelScan,
-    dismissScanProgress,
-    createPlaylist,
-    updatePlaylist,
-    deletePlaylist,
-    addToPlaylist,
-    removeFromPlaylist,
-    reorderPlaylist,
-    seedSamples
-  };
+  return useMemo(
+    () => ({
+      videos: metadata.videos,
+      playbackHistory,
+      historyMap,
+      folders: metadata.folders,
+      playlists: metadata.playlists,
+      playlistVideos: metadata.playlistVideos,
+      scanProgress,
+      isLoading,
+      error,
+      refresh,
+      upsertVideos,
+      updateVideo,
+      deleteVideo,
+      toggleFavorite,
+      setWatched,
+      savePlayback,
+      deletePlayback,
+      clearPlayback,
+      addFolder,
+      removeFolder,
+      scanFolder,
+      scanAll,
+      cancelScan,
+      dismissScanProgress,
+      createPlaylist,
+      updatePlaylist,
+      deletePlaylist,
+      addToPlaylist,
+      removeFromPlaylist,
+      reorderPlaylist,
+      seedSamples
+    }),
+    [
+      metadata,
+      playbackHistory,
+      historyMap,
+      scanProgress,
+      isLoading,
+      error,
+      refresh,
+      upsertVideos,
+      updateVideo,
+      deleteVideo,
+      toggleFavorite,
+      setWatched,
+      savePlayback,
+      deletePlayback,
+      clearPlayback,
+      addFolder,
+      removeFolder,
+      scanFolder,
+      scanAll,
+      cancelScan,
+      dismissScanProgress,
+      createPlaylist,
+      updatePlaylist,
+      deletePlaylist,
+      addToPlaylist,
+      removeFromPlaylist,
+      reorderPlaylist,
+      seedSamples
+    ]
+  );
 }

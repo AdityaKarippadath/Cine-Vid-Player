@@ -14,6 +14,11 @@ import { getBuiltInSmartPlaylists } from '../../utils/smartPlaylists';
 import { getMediaProtocolUrl } from '../fileSystem/scanner';
 import { logger } from './logger';
 import { storeService } from './storeService';
+import {
+  computeVideoPlaybackPatch,
+  hasMeaningfulPlaybackChange,
+  normalizePlaybackRecord
+} from '../../utils/playbackTracking';
 
 const CURRENT_SCHEMA_VERSION = 1;
 
@@ -411,29 +416,34 @@ export class LibraryDatabaseService {
 
   public savePlayback(record: PlaybackHistoryRecord): PlaybackHistoryRecord {
     this.ensureInit();
-    const existing = this.historyByVideoId.get(record.videoId);
+    const normalized = normalizePlaybackRecord(record);
+    const existing = this.historyByVideoId.get(normalized.videoId);
+
+    if (
+      existing &&
+      !hasMeaningfulPlaybackChange(existing, normalized, { positionThresholdSec: 0.5 })
+    ) {
+      return existing;
+    }
+
     const saved: PlaybackHistoryRecord = {
-      ...record,
-      id: existing?.id || record.id || `ph_${record.videoId}`,
-      lastUpdated: record.lastUpdated || Date.now()
+      ...normalized,
+      id: existing?.id || normalized.id || `ph_${normalized.videoId}`
     };
 
     if (existing) {
-      const idx = this.db.playbackHistory.findIndex((h) => h.videoId === record.videoId);
+      const idx = this.db.playbackHistory.findIndex((h) => h.videoId === normalized.videoId);
       if (idx !== -1) this.db.playbackHistory[idx] = saved;
     } else {
       this.db.playbackHistory.push(saved);
     }
-    this.historyByVideoId.set(record.videoId, saved);
+    this.historyByVideoId.set(normalized.videoId, saved);
 
-    const video = this.videoById.get(record.videoId);
+    const video = this.videoById.get(normalized.videoId);
     if (video) {
-      video.lastPlayed = saved.lastUpdated;
-      if (saved.duration > 0 && video.duration <= 0) {
-        video.duration = saved.duration;
-      }
-      if (saved.completionStatus === 'completed') {
-        video.isWatched = true;
+      const patch = computeVideoPlaybackPatch(video, saved, true);
+      if (patch) {
+        Object.assign(video, patch);
       }
     }
 

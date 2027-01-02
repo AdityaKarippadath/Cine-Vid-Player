@@ -18,6 +18,11 @@ import {
   parseResolutionString
 } from '../utils/smartPlaylists';
 import { isElectron } from './electronService';
+import {
+  computeVideoPlaybackPatch,
+  hasMeaningfulPlaybackChange,
+  normalizePlaybackRecord
+} from '../utils/playbackTracking';
 
 const WEB_DB_KEY = 'cine_smart_library_db_v1';
 const WEB_SEEDED_KEY = 'cine_smart_library_seeded_v1';
@@ -258,27 +263,33 @@ export const libraryStore = {
   },
 
   async savePlayback(record: PlaybackHistoryRecord): Promise<PlaybackHistoryRecord | null> {
+    const normalized = normalizePlaybackRecord(record);
     if (isElectron() && window.electronAPI?.saveLibraryPlayback) {
-      return window.electronAPI.saveLibraryPlayback(record);
+      return window.electronAPI.saveLibraryPlayback(normalized);
     }
     const db = loadWebDb();
-    const hIdx = db.playbackHistory.findIndex((h) => h.videoId === record.videoId);
-    if (hIdx !== -1) {
-      db.playbackHistory[hIdx] = record;
-    } else {
-      db.playbackHistory.push(record);
+    const hIdx = db.playbackHistory.findIndex((h) => h.videoId === normalized.videoId);
+    const existing = hIdx !== -1 ? db.playbackHistory[hIdx] : undefined;
+
+    if (!hasMeaningfulPlaybackChange(existing, normalized, { positionThresholdSec: 0.5 })) {
+      return null;
     }
-    const vIdx = db.videos.findIndex((v) => v.id === record.videoId);
+
+    if (hIdx !== -1) {
+      db.playbackHistory[hIdx] = normalized;
+    } else {
+      db.playbackHistory.push(normalized);
+    }
+
+    const vIdx = db.videos.findIndex((v) => v.id === normalized.videoId);
     if (vIdx !== -1) {
-      db.videos[vIdx] = {
-        ...db.videos[vIdx],
-        lastPlayed: record.lastUpdated,
-        duration: record.duration > 0 ? record.duration : db.videos[vIdx].duration,
-        isWatched: record.completionStatus === 'completed' ? true : db.videos[vIdx].isWatched
-      };
+      const patch = computeVideoPlaybackPatch(db.videos[vIdx], normalized, true);
+      if (patch) {
+        db.videos[vIdx] = { ...db.videos[vIdx], ...patch };
+      }
     }
     saveWebDb(db);
-    return record;
+    return normalized;
   },
 
   async deletePlayback(videoId: string): Promise<void> {

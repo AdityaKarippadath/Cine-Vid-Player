@@ -46,6 +46,12 @@ import {
 } from '../../shared/types';
 import { evaluatePlaybackCompletion } from '../../utils/smartPlaylists';
 import {
+  PLAYBACK_PAUSE_EPSILON_SEC,
+  PLAYBACK_SAVE_INTERVAL_MS,
+  SavePlaybackOptions,
+  hasMeaningfulPlaybackChange
+} from '../../utils/playbackTracking';
+import {
   detectBrowserCodecCapabilities,
   extractFilePathFromMediaUrl,
   formatMediaErrorMessage,
@@ -91,7 +97,7 @@ interface VideoPlayerProps {
   onToggleShortcuts: () => void;
   onShowToast: (text: string) => void;
   onTimeUpdate?: (currentTime: number, duration: number) => void;
-  onSavePlaybackProgress?: (record: PlaybackHistoryRecord) => void;
+  onSavePlaybackProgress?: (record: PlaybackHistoryRecord, options?: SavePlaybackOptions) => Promise<void> | void;
   onReportVideoMetadata?: (videoId: string, meta: { duration: number; width: number; height: number }) => void;
   onRegisterSeek?: (seekFn: (time: number) => void) => void;
 }
@@ -145,6 +151,22 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const activeJobIdRef = useRef<string | null>(null);
   const fallbackAttemptedRef = useRef<Set<string>>(new Set());
   const pendingResumeTimeRef = useRef<{ time: number; shouldPlay: boolean } | null>(null);
+  const prevIsPlayingRef = useRef<boolean>(false);
+  const lastSavedRecordRef = useRef<PlaybackHistoryRecord | null>(null);
+
+  // Keep latest callbacks/settings in refs so lifecycle effects never re-run on parent re-renders
+  const onSavePlaybackProgressRef = useRef(onSavePlaybackProgress);
+  onSavePlaybackProgressRef.current = onSavePlaybackProgress;
+  const onTimeUpdateRef = useRef(onTimeUpdate);
+  onTimeUpdateRef.current = onTimeUpdate;
+  const onRegisterSeekRef = useRef(onRegisterSeek);
+  onRegisterSeekRef.current = onRegisterSeek;
+  const onReportVideoMetadataRef = useRef(onReportVideoMetadata);
+  onReportVideoMetadataRef.current = onReportVideoMetadata;
+  const savedPlaybackRef = useRef(savedPlayback);
+  savedPlaybackRef.current = savedPlayback;
+  const librarySettingsRef = useRef(librarySettings);
+  librarySettingsRef.current = librarySettings;
 
   const [controlsVisible, setControlsVisible] = useState(true);
   const [contextMenuPos, setContextMenuPos] = useState<{ x: number; y: number } | null>(null);
@@ -187,6 +209,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
   const { isFullscreen, toggleFullscreen } = useFullscreen(containerRef);
 
+  const handleVideoEndRef = useRef<() => void>(() => {});
+  const stableOnVideoEnd = useCallback(() => {
+    handleVideoEndRef.current();
+  }, []);
+
   const {
     videoRef,
     isPlaying,
@@ -217,7 +244,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     currentVideo,
     settings,
     subtitleSettings,
-    onVideoEnd: onNextVideo,
+    onVideoEnd: stableOnVideoEnd,
     onShowToast
   });
 
@@ -497,9 +524,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           const defaultAudio = probe.audioTracks.find((t) => t.isDefault) || probe.audioTracks[0];
           setSelectedAudioStreamIndex(defaultAudio?.index ?? null);
 
-          if (probe.success && onReportVideoMetadata) {
+          if (probe.success && onReportVideoMetadataRef.current) {
             const v0 = probe.videoTracks[0];
-            onReportVideoMetadata(currentVideo.id, {
+            onReportVideoMetadataRef.current(currentVideo.id, {
               duration: probe.duration,
               width: v0?.width || 0,
               height: v0?.height || 0
@@ -750,79 +777,115 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     ]
   );
 
-  // Flush playback history helper
+  // Flush playback history helper (stable reference — reads latest values from refs)
   const flushPlaybackHistory = useCallback(
-    (force = false) => {
+    (force = false, positionThresholdSec?: number, overridePosition?: number) => {
       const vid = activeVideoRef.current;
-      if (!vid || !onSavePlaybackProgress) return;
-      const { time, duration: dur } = latestProgressRef.current;
+      const saveFn = onSavePlaybackProgressRef.current;
+      if (!vid || !saveFn) return;
+      const dur = latestProgressRef.current.duration;
+      const time = overridePosition !== undefined ? overridePosition : latestProgressRef.current.time;
       if (time < 0.5 && !force) return;
 
+      const libSettings = librarySettingsRef.current;
+      const prevSaved =
+        lastSavedRecordRef.current?.videoId === vid.id
+          ? lastSavedRecordRef.current
+          : savedPlaybackRef.current?.videoId === vid.id
+            ? savedPlaybackRef.current
+            : undefined;
       const evaluation = evaluatePlaybackCompletion({
         position: time,
         duration: dur,
         watchedSeconds: watchedSecondsRef.current,
-        thresholdPercent: librarySettings?.completionThresholdPercent ?? 90,
-        autoMarkWatched: librarySettings?.autoMarkWatched ?? true,
-        previouslyCompleted: savedPlayback?.completionStatus === 'completed'
+        thresholdPercent: libSettings?.completionThresholdPercent ?? 90,
+        autoMarkWatched: libSettings?.autoMarkWatched ?? true,
+        previouslyCompleted: prevSaved?.completionStatus === 'completed'
       });
 
       const record: PlaybackHistoryRecord = {
         id: `ph_${vid.id}`,
         videoId: vid.id,
         playbackPosition: Math.max(0, time),
-        duration: dur > 0 ? dur : savedPlayback?.duration || 0,
+        duration: dur > 0 ? dur : prevSaved?.duration || 0,
         watchedSeconds: watchedSecondsRef.current,
         completionStatus: evaluation.completionStatus,
         lastUpdated: Date.now()
       };
-      onSavePlaybackProgress(record);
-      lastSavedWallTimeRef.current = Date.now();
+
+      if (
+        !hasMeaningfulPlaybackChange(prevSaved, record, {
+          force,
+          positionThresholdSec
+        })
+      ) {
+        return;
+      }
+
+      lastSavedRecordRef.current = record;
+      lastSavedWallTimeRef.current = record.lastUpdated;
+      Promise.resolve(saveFn(record, { force, positionThresholdSec })).catch(() => {});
     },
-    [
-      librarySettings?.autoMarkWatched,
-      librarySettings?.completionThresholdPercent,
-      onSavePlaybackProgress,
-      savedPlayback?.completionStatus,
-      savedPlayback?.duration
-    ]
+    []
   );
 
+  handleVideoEndRef.current = () => {
+    const finalDur = latestProgressRef.current.duration || videoRef.current?.duration || 0;
+    if (finalDur > 0) {
+      latestProgressRef.current = { time: finalDur, duration: finalDur };
+      flushPlaybackHistory(true, 0, finalDur);
+    } else {
+      flushPlaybackHistory(true, 0);
+    }
+    onNextVideo();
+  };
+
   useEffect(() => {
+    // Flush previous video progress before switching refs to the newly selected video
+    if (activeVideoRef.current && activeVideoRef.current.id !== currentVideo?.id) {
+      flushPlaybackHistory(false, PLAYBACK_PAUSE_EPSILON_SEC);
+    }
     activeVideoRef.current = currentVideo;
-    watchedSecondsRef.current = savedPlayback?.watchedSeconds || 0;
+    const saved =
+      savedPlaybackRef.current?.videoId === currentVideo?.id ? savedPlaybackRef.current : undefined;
+    watchedSecondsRef.current = saved?.watchedSeconds || 0;
+    lastSavedRecordRef.current = saved || null;
     lastSampledTimeRef.current = 0;
     lastSavedWallTimeRef.current = 0;
     latestProgressRef.current = { time: 0, duration: 0 };
     reportedMetaVideoIdRef.current = null;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentVideo?.id]);
+    prevIsPlayingRef.current = false;
+  }, [currentVideo?.id, flushPlaybackHistory]);
 
   useEffect(() => {
     latestProgressRef.current = { time: currentTime, duration };
-    onTimeUpdate?.(currentTime, duration);
+    onTimeUpdateRef.current?.(currentTime, duration);
 
     if (isPlaying) {
       const delta = currentTime - lastSampledTimeRef.current;
       if (delta > 0 && delta <= 2.5) {
         watchedSecondsRef.current += delta;
       }
-      if (Date.now() - lastSavedWallTimeRef.current >= 7000 && currentTime >= 1) {
+      if (Date.now() - lastSavedWallTimeRef.current >= PLAYBACK_SAVE_INTERVAL_MS && currentTime >= 1) {
         flushPlaybackHistory(false);
       }
     }
     lastSampledTimeRef.current = currentTime;
-  }, [currentTime, duration, isPlaying, onTimeUpdate, flushPlaybackHistory]);
+  }, [currentTime, duration, isPlaying, flushPlaybackHistory]);
 
+  // Flush only on genuine playing -> paused transitions
   useEffect(() => {
-    if (!isPlaying && latestProgressRef.current.time >= 1) {
-      flushPlaybackHistory(false);
+    const wasPlaying = prevIsPlayingRef.current;
+    prevIsPlayingRef.current = isPlaying;
+    if (wasPlaying && !isPlaying && latestProgressRef.current.time >= 1) {
+      flushPlaybackHistory(false, PLAYBACK_PAUSE_EPSILON_SEC);
     }
   }, [isPlaying, flushPlaybackHistory]);
 
+  // Flush on window close and true component unmount only
   useEffect(() => {
     const handleBeforeUnload = () => {
-      flushPlaybackHistory(false);
+      flushPlaybackHistory(false, PLAYBACK_PAUSE_EPSILON_SEC);
       if (activeJobIdRef.current) {
         void cancelMediaProcess(activeJobIdRef.current);
       }
@@ -830,7 +893,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     window.addEventListener('beforeunload', handleBeforeUnload);
     return () => {
       window.removeEventListener('beforeunload', handleBeforeUnload);
-      flushPlaybackHistory(false);
+      flushPlaybackHistory(false, PLAYBACK_PAUSE_EPSILON_SEC);
     };
   }, [flushPlaybackHistory]);
 
@@ -839,20 +902,20 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       currentVideo &&
       duration > 0 &&
       reportedMetaVideoIdRef.current !== currentVideo.id &&
-      onReportVideoMetadata
+      onReportVideoMetadataRef.current
     ) {
       reportedMetaVideoIdRef.current = currentVideo.id;
-      onReportVideoMetadata(currentVideo.id, {
+      onReportVideoMetadataRef.current(currentVideo.id, {
         duration,
         width: videoWidth,
         height: videoHeight
       });
     }
-  }, [currentVideo, duration, videoWidth, videoHeight, onReportVideoMetadata]);
+  }, [currentVideo?.id, duration, videoWidth, videoHeight]);
 
   useEffect(() => {
-    onRegisterSeek?.(seekTo);
-  }, [seekTo, onRegisterSeek]);
+    onRegisterSeekRef.current?.(seekTo);
+  }, [seekTo]);
 
   const cycleAspectRatio = useCallback(() => {
     const modes: AspectRatioMode[] = ['contain', 'cover', '16:9', '4:3', '21:9', 'fill'];
@@ -1242,17 +1305,24 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         onStartOver={() => {
           seekTo(0);
           watchedSecondsRef.current = 0;
+          lastSampledTimeRef.current = 0;
+          latestProgressRef.current = { time: 0, duration };
           if (currentVideo) {
             extensionStorage.clearPlaybackPosition(currentVideo.id);
-            onSavePlaybackProgress?.({
+            const resetRecord: PlaybackHistoryRecord = {
               id: `ph_${currentVideo.id}`,
               videoId: currentVideo.id,
               playbackPosition: 0,
-              duration: duration || savedPlayback?.duration || 0,
+              duration: duration || savedPlaybackRef.current?.duration || 0,
               watchedSeconds: 0,
               completionStatus: 'unwatched',
               lastUpdated: Date.now()
-            });
+            };
+            lastSavedRecordRef.current = resetRecord;
+            lastSavedWallTimeRef.current = resetRecord.lastUpdated;
+            Promise.resolve(
+              onSavePlaybackProgressRef.current?.(resetRecord, { force: true })
+            ).catch(() => {});
           }
           setResumePrompt({ show: false, savedTime: 0 });
           play();
